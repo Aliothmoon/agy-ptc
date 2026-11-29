@@ -156,7 +156,7 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
 - `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })`（默认 `2 MB`，传 `{ maxBytes }` 最高 `16 MB`；自动解压 `.gz` 文本并透明解码 Windows PowerShell 生成的 UTF-16LE/BE BOM 日志）
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)`（默认 `sha256`）
-- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)`（含数值 `mtimeMs`）· `fs.list(path, { detail? })` · `fs.tree(path, depth?)`
+- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)`（含数值 `mtimeMs`）· `fs.list(path, { detail? })`（`string[]`）· `fs.tree(path, depth?)`（`string[]`）
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
 - `search.glob(pattern, { path?, maxResults?, detail? })`（支持 `{a,b}` 花括号；`{ detail: true }` 返回 `[{ path, size, mtimeMs }]`）
 

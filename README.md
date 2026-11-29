@@ -156,7 +156,7 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
 - `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })` (`2 MB` default, up to `16 MB` via `{ maxBytes }`; transparently gunzips `.gz` and decodes UTF-16LE/BE BOM logs)
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)` (`sha256` default)
-- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` (incl. `mtimeMs`) · `fs.list(path, { detail? })` · `fs.tree(path, depth?)`
+- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` (incl. `mtimeMs`) · `fs.list(path, { detail? })` (`string[]`) · `fs.tree(path, depth?)` (`string[]`)
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
 - `search.glob(pattern, { path?, maxResults?, detail? })` (supports `{a,b}` braces; `{ detail: true }` returns `[{ path, size, mtimeMs }]`)
 
