@@ -786,3 +786,74 @@ func TestLaunchMjsAutoBootstrapWithSHA256Verification(t *testing.T) {
 		t.Fatalf("expected bootstrapped binary in %s/bin: %v", goodDataDir, stErr)
 	}
 }
+
+func TestSidecarIssue3StatsSeparationCancelFilterAndWindowNotice(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	tmp := t.TempDir()
+	jsonlPath := filepath.Join(tmp, "executions.jsonl")
+	var b strings.Builder
+	// 1. Caught defensive probes (partial_op_error) must NOT pollute categories or failingCapabilities.
+	b.WriteString(`{"id":"r_caught","timestamp":"2026-12-07T10:00:00Z","status":"partial_op_error","errorCategory":"not_found","durationMs":30,"hostOps":2,"failedOps":1,"traces":[{"seq":1,"capability":"fs.list","status":"error","kind":"NotFound","error":"docs/adr not found"},{"seq":2,"capability":"fs.read","status":"ok"}]}` + "\n")
+	// 2. Uncaught error with cascading canceled sibling traces (both new status:'canceled' and legacy status:'error' + 'context canceled').
+	b.WriteString(`{"id":"r_cancel","timestamp":"2026-12-07T10:01:00Z","status":"runtime_error","errorCategory":"not_found","durationMs":40,"hostOps":3,"failedOps":1,"traces":[{"seq":1,"capability":"fs.read","status":"error","kind":"NotFound","error":"missing.go not found"},{"seq":2,"capability":"search.rg","status":"canceled","kind":"Canceled","error":"context canceled"},{"seq":3,"capability":"git.status","status":"error","kind":"Error","error":"git status canceled: context canceled"}]}` + "\n")
+	// 3. Three edit.apply failures: 1x early rare error, 2x frequent error -> sample must pick the frequent one.
+	b.WriteString(`{"id":"r_e1","timestamp":"2026-12-07T10:02:00Z","status":"runtime_error","errorCategory":"edit_hunk_mismatch","durationMs":20,"hostOps":1,"failedOps":1,"traces":[{"seq":1,"capability":"edit.apply","status":"error","kind":"BadArgs","error":"early rare overlap"}]}` + "\n")
+	b.WriteString(`{"id":"r_e2","timestamp":"2026-12-07T10:03:00Z","status":"runtime_error","errorCategory":"edit_hunk_mismatch","durationMs":20,"hostOps":1,"failedOps":1,"traces":[{"seq":1,"capability":"edit.apply","status":"error","kind":"NoMatch","error":"dominant target mismatch"}]}` + "\n")
+	b.WriteString(`{"id":"r_e3","timestamp":"2026-12-07T10:04:00Z","status":"runtime_error","errorCategory":"edit_hunk_mismatch","durationMs":20,"hostOps":1,"failedOps":1,"traces":[{"seq":1,"capability":"edit.apply","status":"error","kind":"NoMatch","error":"dominant target mismatch"}]}` + "\n")
+	if err := os.WriteFile(jsonlPath, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	serverMjs, err := filepath.Abs(filepath.Join("..", "..", "plugin", "sidecars", "ptc_panel", "server.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+import { pathToFileURL } from 'node:url';
+const [serverPath, jsonlPath] = process.argv.slice(1);
+const mod = await import(pathToFileURL(serverPath).href);
+const full = mod.readJsonlWindow(jsonlPath, 4 * 1024 * 1024);
+const small = mod.readJsonlWindow(jsonlPath, 256);
+const stats = mod.computeStats(full.entries);
+console.log(JSON.stringify({ fullTrunc: full.truncated, smallTrunc: small.truncated, smallSize: small.fileSizeBytes, stats }));
+`
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script, serverMjs, jsonlPath)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("sidecar issue3 check failed: %v\n%s", runErr, out)
+	}
+	var res struct {
+		FullTrunc  bool `json:"fullTrunc"`
+		SmallTrunc bool `json:"smallTrunc"`
+		SmallSize  int  `json:"smallSize"`
+		Stats      struct {
+			Categories          map[string]int `json:"categories"`
+			CaughtCategories    map[string]int `json:"caughtCategories"`
+			FailingCapabilities []struct {
+				Capability string `json:"capability"`
+				Failed     int    `json:"failed"`
+				Sample     string `json:"sample"`
+			} `json:"failingCapabilities"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("unmarshal sidecar JSON failed: %v\nraw: %s", err, out)
+	}
+	if res.FullTrunc || !res.SmallTrunc || res.SmallSize <= 256 {
+		t.Fatalf("unexpected tail window metadata: %+v", res)
+	}
+	if res.Stats.Categories["not_found"] != 1 || res.Stats.CaughtCategories["not_found"] != 1 {
+		t.Fatalf("expected uncaught not_found=1 and caught not_found=1, got cats=%+v caught=%+v", res.Stats.Categories, res.Stats.CaughtCategories)
+	}
+	for _, fc := range res.Stats.FailingCapabilities {
+		if fc.Capability == "fs.list" || fc.Capability == "search.rg" || fc.Capability == "git.status" {
+			t.Fatalf("caught or canceled capability leaked into failingCapabilities: %+v", res.Stats.FailingCapabilities)
+		}
+		if fc.Capability == "edit.apply" && fc.Sample != "dominant target mismatch" {
+			t.Fatalf("expected most-frequent sample for edit.apply, got %q", fc.Sample)
+		}
+	}
+}

@@ -96,7 +96,7 @@ Commands:
   logs [-e] [--plain] [--id <id>]        Open interactive TUI log viewer (or plain CLI with --plain/--json)
   ui [--data-dir <dir>]                  Alias for 'logs' (interactive live TUI console)
   errors [--plain] [--id <ptc_id>]       Open TUI on Errors tab (or plain CLI with --plain/--json)
-  stats                                  Summarize PTC error categories & failing capability hotspots
+  stats [--since 7d] [--json]            Summarize PTC savings metrics, error categories & capability hotspots
   bench [--recent <N> | <file>]          Analyze local Antigravity transcript.jsonl efficiency
   install [--project <dir>]              Install & validate plugin into Antigravity CLI
   doctor [--plugin-dir <dir>]            Run live MCP handshake, hook latency & strict validation
@@ -454,14 +454,30 @@ func readJSONLDelta(path string, offset int64) ([]audit.Entry, int64) {
 func runStats(args []string) {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Explicit plugin data directory")
+	since := fs.String("since", "all", "Time window (e.g. 24h, 7d, 30d, all)")
+	asJSON := fs.Bool("json", false, "Output JSON")
 	_ = fs.Parse(args)
 
+	winDur, dErr := audit.ParseSinceDuration(*since)
+	if dErr != nil {
+		fmt.Fprintf(os.Stderr, "stats error: %v\n", dErr)
+		os.Exit(1)
+	}
 	entries, _, err := audit.LoadEntries(*dataDir, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stats error: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Print(audit.FormatStats(entries))
+	if winDur > 0 {
+		entries = audit.FilterEntriesSince(entries, time.Now().Add(-winDur))
+	}
+	summary := audit.ComputeStats(entries)
+	if *asJSON {
+		raw, _ := json.MarshalIndent(summary, "", "  ")
+		fmt.Println(string(raw))
+		return
+	}
+	fmt.Print(audit.FormatStatsSummary(summary))
 }
 
 func runInstall(args []string) error {

@@ -2,7 +2,7 @@ module github.com/aliothmoon/agy-ptc
 
 go 1.27.1
 
-require github.com/aliothmoon/mcplex v0.8.7-0.20261201042233-57835672f535
+require github.com/aliothmoon/mcplex v0.9.4
 
 require (
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect

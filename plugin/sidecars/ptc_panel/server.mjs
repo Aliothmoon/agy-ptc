@@ -103,15 +103,20 @@ const jsonlTailCache = new Map();
 
 // Streams only the trailing `<= maxBytes` slice from disk and memoizes by (mtimeMs, size)
 // so 2.5s UI polling performs 0 disk reads and 0 JSON parses while idle.
-export function readJsonlEntries(filePath, maxBytes = 4 * 1024 * 1024) {
+export function readJsonlWindow(filePath, maxBytes = 4 * 1024 * 1024) {
   try {
-    if (!existsSync(filePath)) return [];
+    if (!existsSync(filePath)) return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
     const st = statSync(filePath);
-    if (st.size === 0) return [];
+    if (st.size === 0) return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
 
     const cached = jsonlTailCache.get(filePath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.maxBytes === maxBytes) {
-      return cached.entries;
+      return {
+        entries: cached.entries,
+        fileSizeBytes: st.size,
+        windowBytes: maxBytes,
+        truncated: st.size > maxBytes,
+      };
     }
 
     const offset = Math.max(0, st.size - maxBytes);
@@ -149,23 +154,40 @@ export function readJsonlEntries(filePath, maxBytes = 4 * 1024 * 1024) {
       if (oldestKey) jsonlTailCache.delete(oldestKey);
     }
     jsonlTailCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, maxBytes, entries });
-    return entries;
+    return {
+      entries,
+      fileSizeBytes: st.size,
+      windowBytes: maxBytes,
+      truncated: offset > 0,
+    };
   } catch {
-    return [];
+    return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
   }
 }
 
-function loadMergedEntries(primaryDataDir, errorsOnly = false) {
+export function readJsonlEntries(filePath, maxBytes = 4 * 1024 * 1024) {
+  return readJsonlWindow(filePath, maxBytes).entries;
+}
+
+function loadMergedEntriesWithMeta(primaryDataDir, errorsOnly = false) {
   const fileName = errorsOnly ? 'errors.jsonl' : 'executions.jsonl';
   const dirs = discoverLogDirs(primaryDataDir);
-  if (dirs.length === 0) return [];
+  const logWindow = { truncated: false, fileSizeBytes: 0, windowBytes: 4 * 1024 * 1024 };
+  if (dirs.length === 0) return { entries: [], logWindow };
   if (dirs.length === 1) {
-    return readJsonlEntries(join(dirs[0], fileName));
+    const w = readJsonlWindow(join(dirs[0], fileName));
+    return {
+      entries: w.entries,
+      logWindow: { truncated: w.truncated, fileSizeBytes: w.fileSizeBytes, windowBytes: w.windowBytes },
+    };
   }
   const seen = new Set();
   const merged = [];
   for (const d of dirs) {
-    for (const e of readJsonlEntries(join(d, fileName))) {
+    const w = readJsonlWindow(join(d, fileName));
+    if (w.truncated) logWindow.truncated = true;
+    logWindow.fileSizeBytes += w.fileSizeBytes;
+    for (const e of w.entries) {
       const key = e.id ? `${e.id}:${e.timestamp || ''}` : '';
       if (key && seen.has(key)) continue;
       if (key) seen.add(key);
@@ -173,7 +195,11 @@ function loadMergedEntries(primaryDataDir, errorsOnly = false) {
     }
   }
   merged.sort((a, b) => String(a.timestamp || '').localeCompare(String(b.timestamp || '')));
-  return merged;
+  return { entries: merged, logWindow };
+}
+
+function loadMergedEntries(primaryDataDir, errorsOnly = false) {
+  return loadMergedEntriesWithMeta(primaryDataDir, errorsOnly).entries;
 }
 
 export function computeStats(entries) {
@@ -184,33 +210,92 @@ export function computeStats(entries) {
     errorRuns: 0,
     spilledRuns: 0,
     totalOps: 0,
+    turnsSaved: 0,
     opsPerRun: 0,
     avgDurationMs: 0,
     categories: {},
+    caughtCategories: {},
     failingCapabilities: [],
+    caughtCapabilities: [],
   };
   let totalDur = 0;
   const capTotal = {};
   const capFail = {};
-  const capSample = {};
+  const capCaught = {};
+  const capFailSamples = {};
+  const capCaughtSamples = {};
+  let sampleSeq = 0;
+
+  const isSecondaryCancelTrace = (tr) => {
+    const st = String(tr?.status || '').toLowerCase();
+    const kind = String(tr?.kind || '');
+    if (st === 'canceled' || kind === 'Canceled') return true;
+    if (kind && kind !== 'Error') return false;
+    const low = String(tr?.error || '').trim().toLowerCase();
+    return low.includes('context canceled') ||
+      low.includes('outer execution already ended') ||
+      low.includes('outer program ended') ||
+      low.startsWith('canceled after ') ||
+      low.includes(' canceled after ') ||
+      low.endsWith(': canceled');
+  };
+
+  const recordSample = (bucket, cap, errText) => {
+    const clean = String(errText || '').trim().slice(0, 110);
+    if (!clean) return;
+    if (!bucket[cap]) bucket[cap] = Object.create(null);
+    sampleSeq++;
+    const cur = bucket[cap][clean];
+    if (cur) {
+      cur.count++;
+      cur.lastSeq = sampleSeq;
+    } else {
+      bucket[cap][clean] = { count: 1, lastSeq: sampleSeq };
+    }
+  };
+
+  const pickTopSample = (bucket, cap) => {
+    const map = bucket[cap];
+    if (!map) return '';
+    let bestMsg = '';
+    let bestCount = 0;
+    let bestSeq = -1;
+    for (const [msg, info] of Object.entries(map)) {
+      if (info.count > bestCount || (info.count === bestCount && info.lastSeq > bestSeq)) {
+        bestMsg = msg;
+        bestCount = info.count;
+        bestSeq = info.lastSeq;
+      }
+    }
+    return bestMsg;
+  };
 
   for (const e of entries) {
     totalDur += Number(e.durationMs || 0);
-    stats.totalOps += Number(e.hostOps || 0);
+    const ops = Number(e.hostOps || 0);
+    stats.totalOps += ops;
+    if (ops > 1) stats.turnsSaved += ops - 1;
     if (e.autoSpilled) stats.spilledRuns++;
 
+    let isCaught = false;
+    let isHardFailure = false;
     if (e.status === 'ok' && !Number(e.failedOps || 0)) {
       stats.okRuns++;
     } else if (e.status === 'partial_op_error') {
       stats.partialRuns++;
+      isCaught = true;
     } else {
       stats.errorRuns++;
+      isHardFailure = true;
     }
 
-    if (e.errorCategory) {
-      stats.categories[e.errorCategory] = (stats.categories[e.errorCategory] || 0) + 1;
-    } else if (e.status && e.status !== 'ok') {
-      stats.categories[e.status] = (stats.categories[e.status] || 0) + 1;
+    const cat = e.errorCategory || (e.status && e.status !== 'ok' ? e.status : '');
+    if (cat) {
+      if (isHardFailure) {
+        stats.categories[cat] = (stats.categories[cat] || 0) + 1;
+      } else if (isCaught) {
+        stats.caughtCategories[cat] = (stats.caughtCategories[cat] || 0) + 1;
+      }
     }
 
     if (Array.isArray(e.traces)) {
@@ -218,12 +303,15 @@ export function computeStats(entries) {
         const cap = tr.capability || tr.op || '';
         if (!cap) continue;
         capTotal[cap] = (capTotal[cap] || 0) + 1;
+        if (isSecondaryCancelTrace(tr)) continue;
         const isTraceErr = tr.status ? tr.status === 'error' : tr.ok === false;
-        if (isTraceErr) {
+        if (!isTraceErr) continue;
+        if (isHardFailure) {
           capFail[cap] = (capFail[cap] || 0) + 1;
-          if (!capSample[cap] && tr.error) {
-            capSample[cap] = String(tr.error).slice(0, 110);
-          }
+          recordSample(capFailSamples, cap, tr.error);
+        } else if (isCaught) {
+          capCaught[cap] = (capCaught[cap] || 0) + 1;
+          recordSample(capCaughtSamples, cap, tr.error);
         }
       }
     }
@@ -241,7 +329,17 @@ export function computeStats(entries) {
       capability: cap,
       failed: capFail[cap],
       total: capTotal[cap] || capFail[cap],
-      sample: capSample[cap] || '',
+      sample: pickTopSample(capFailSamples, cap),
+    }));
+
+  stats.caughtCapabilities = Object.keys(capCaught)
+    .sort((a, b) => capCaught[b] - capCaught[a] || a.localeCompare(b))
+    .slice(0, 8)
+    .map(cap => ({
+      capability: cap,
+      failed: capCaught[cap],
+      total: capTotal[cap] || capCaught[cap],
+      sample: pickTopSample(capCaughtSamples, cap),
     }));
 
   return stats;
@@ -362,12 +460,13 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       lastStatus: 'idle',
       updatedAt: '',
     });
-    const execEntries = loadMergedEntries(dataDir, false);
+    const { entries: execEntries, logWindow } = loadMergedEntriesWithMeta(dataDir, false);
     const stats = computeStats(execEntries);
     const policy = readPolicy(dataDir);
     return {
       liveStatus,
       stats,
+      logWindow,
       policy,
       env: {
         dataDir,

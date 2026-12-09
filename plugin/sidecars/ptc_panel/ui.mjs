@@ -323,6 +323,10 @@ export function buildUiHtml() {
         <div id="diag-cats" style="margin-top:8px;"></div>
         <div class="sec-label" id="t-diag-caps-title" style="margin-top:10px;"></div>
         <div id="diag-caps" style="margin-top:6px;"></div>
+        <div id="diag-caught-wrap" style="display:none;margin-top:10px;">
+          <div class="sec-label" id="t-diag-caught-title"></div>
+          <div id="diag-caught" style="margin-top:6px;"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -380,11 +384,13 @@ export function buildUiHtml() {
         policySaved: 'Saved. Takes effect on the next execution.',
         policySaveFailed: 'Failed to save policy.',
         savePolicy: 'Save Policy',
-        errorHotspots: 'Error Distribution',
-        failingCaps: 'Top Failing Host Capabilities',
+        errorHotspots: 'Error Distribution (Uncaught)',
+        failingCaps: 'Top Failing Host Capabilities (Uncaught)',
+        caughtProbesTitle: 'Caught / Recovered Probes (Non-Fatal)',
+        windowTruncated: (winMB, totMB) => ' · Recent ' + winMB + ' MB window of ' + totMB + ' MB log',
         dataDirPrefix: 'Data directory: ',
-        noErrors: 'No errors recorded.',
-        noCapFailures: 'No capability errors recorded.',
+        noErrors: 'No uncaught errors recorded.',
+        noCapFailures: 'No uncaught capability errors recorded.',
         doctorTitle: 'Environment Diagnostics (Doctor)',
         runDoctor: 'Run Doctor',
         doctorHint: 'Run Doctor to verify MCP handshake, SessionStart hook latency, and ripgrep availability.',
@@ -430,11 +436,13 @@ export function buildUiHtml() {
         policySaved: '已保存，将于下次执行时生效。',
         policySaveFailed: '保存策略失败。',
         savePolicy: '保存策略',
-        errorHotspots: '错误分类统计',
-        failingCaps: '高频失败宿主能力',
+        errorHotspots: '错误分类统计（未捕获失败）',
+        failingCaps: '高频失败宿主能力（未捕获）',
+        caughtProbesTitle: '已捕获探查 / 降级（非致命）',
+        windowTruncated: (winMB, totMB) => ' · 仅统计最近 ' + winMB + ' MB / 共 ' + totMB + ' MB 日志',
         dataDirPrefix: '数据目录: ',
-        noErrors: '暂无错误记录。',
-        noCapFailures: '暂无能力调用错误。',
+        noErrors: '暂无未捕获错误记录。',
+        noCapFailures: '暂无未捕获能力调用错误。',
         doctorTitle: '环境诊断 (Doctor)',
         runDoctor: '运行诊断',
         doctorHint: '运行诊断以检查 MCP 握手、SessionStart 钩子延迟及 ripgrep 可用性。',
@@ -489,6 +497,7 @@ export function buildUiHtml() {
       document.getElementById('btn-save-policy').textContent = t('savePolicy');
       document.getElementById('t-diag-cats-title').textContent = t('errorHotspots');
       document.getElementById('t-diag-caps-title').textContent = t('failingCaps');
+      document.getElementById('t-diag-caught-title').textContent = t('caughtProbesTitle');
       document.getElementById('t-diag-doc-title').textContent = t('doctorTitle');
       document.getElementById('btn-doctor').textContent = t('runDoctor');
       document.getElementById('t-diag-bench-title').textContent = t('benchTitle');
@@ -573,7 +582,13 @@ export function buildUiHtml() {
         latestCard.style.display = 'none';
       }
 
-      document.getElementById('diag-env').textContent = t('dataDirPrefix') + (ov.env?.dataDir || '-');
+      let envLine = t('dataDirPrefix') + (ov.env?.dataDir || '-');
+      if (ov.logWindow && ov.logWindow.truncated && ov.logWindow.fileSizeBytes > 0) {
+        const winMB = (ov.logWindow.windowBytes / (1024 * 1024)).toFixed(1);
+        const totMB = (ov.logWindow.fileSizeBytes / (1024 * 1024)).toFixed(1);
+        envLine += t('windowTruncated')(winMB, totMB);
+      }
+      document.getElementById('diag-env').textContent = envLine;
       const cats = st.categories || {};
       const catKeys = Object.keys(cats);
       document.getElementById('diag-cats').innerHTML = catKeys.length
@@ -589,6 +604,19 @@ export function buildUiHtml() {
             '</div>'
           ).join('')
         : '<span class="muted">' + esc(t('noCapFailures')) + '</span>';
+      const caughtCats = st.caughtCategories || {};
+      const caughtKeys = Object.keys(caughtCats);
+      const caughtWrap = document.getElementById('diag-caught-wrap');
+      if (caughtWrap) {
+        if (caughtKeys.length) {
+          caughtWrap.style.display = '';
+          document.getElementById('diag-caught').innerHTML = caughtKeys.map(k =>
+            '<span class="badge warn" style="margin-right:6px;margin-bottom:4px;">' + esc(k) + ': ' + caughtCats[k] + '</span>'
+          ).join('');
+        } else {
+          caughtWrap.style.display = 'none';
+        }
+      }
     }
 
     async function refreshOverview() {
@@ -613,11 +641,12 @@ export function buildUiHtml() {
         const bc = badgeClass(e.status, e.failedOps);
         const tracesText = Array.isArray(e.traces) && e.traces.length
           ? e.traces.map(tr => {
-              const ok = tr.status ? tr.status === 'ok' : Boolean(tr.ok);
+              const stStr = tr.status || (tr.ok ? 'ok' : 'error');
+              const prefix = stStr === 'ok' ? 'OK  ' : (stStr === 'canceled' ? 'CNL ' : 'ERR ');
               const cap = tr.capability || tr.op || '';
               const target = tr.target ? '(' + tr.target + ')' : '';
               const wave = tr.wave ? ' [w' + tr.wave + ']' : '';
-              return (ok ? 'OK  ' : 'ERR ') + cap + target + ' (' + (tr.durationMs || 0) + 'ms)' + wave + (tr.error ? ' -> ' + tr.error : '');
+              return prefix + cap + target + ' (' + (tr.durationMs || 0) + 'ms)' + wave + (tr.error ? ' -> ' + tr.error : '');
             }).join('\\n')
           : '';
         return '<div class="log-item">' +
