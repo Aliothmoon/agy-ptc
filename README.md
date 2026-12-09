@@ -36,7 +36,7 @@ Instead of burning 8–15 sequential LLM turns on `grep` -> `read_file` -> `read
 | :--- | :--- | :--- |
 | **Search -> Inspect -> Edit -> Verify** | 6–15 serial LLM round-trips | **1–2 turns** (loops & branching run in `<5ms` local TS VM) |
 | **Intermediate Context Bloat** | Every grep dump & file slice enters chat history | Stays in Go sandbox RAM (up to 16 MB/file, 8 MB `sh.run` stdout); returns `<= 9.6 KB` |
-| **Antigravity `>10 KB` `output.txt` Spills** | Spills to `.system_generated/steps/<N>/output.txt` (+1 read turn) | **0 disk spills** — oversized results page cleanly from `state.get("__result_N")` |
+| **Antigravity `>10 KB` `output.txt` Spills** | Spills to `.system_generated/steps/<N>/output.txt` (+1 read turn) | **0 disk spills** — fence-safe truncation + structural `SpillDigest` & line paging via `state.get("__result_N")` |
 | **Low-Token Multi-File Refactoring** | Echoing 30+ unchanged context lines per `edit_file` | **`edit.replaceSymbol` / `edit.insertSymbol` (`0` target tokens)** + pre-write validation across all files & opt-in `tx.begin()` rollback |
 | **Hung Subprocesses & Host Daemons** | Can stall turns, leak orphans, or kill shared `adb` | **Auto-extended deadline (`20s`..`120s`) + process-tree kill** while preserving shared Windows daemons (`adb`, `sccache`, `mspdbsrv`) |
 | **Runtime Dependencies** | Heavy Python / Deno / Docker sandboxes | **Zero-setup static Go binary (`CGO_ENABLED=0`)** embedding `esbuild` + `goja` + `gotreesitter` |
@@ -47,14 +47,14 @@ Instead of burning 8–15 sequential LLM turns on `grep` -> `read_file` -> `read
 
 ```mermaid
 flowchart LR
-    Agent["Antigravity Agent"] -->|"mcp_agy-ptc_vm_exec\n{ cwd, code, payloads?, timeoutMs? }"| Compiler["esbuild TS -> ES2020\n(<1ms + VLQ SourceMap)"]
+    Agent["Antigravity Agent"] -->|"mcp_agy-ptc_vm_exec\n{ cwd, code, payloads?, namespace?, timeoutMs? }"| Compiler["esbuild TS -> ES2020\n(<1ms + VLQ SourceMap)"]
     Compiler --> VM["Isolated goja JS VM\n(Promise Loop + Watchdog)"]
-    VM --> FS["fs.* & search.*\n(rg --json, glob, .gz, UTF-16)"]
-    VM --> AST["ast.*\n(go/parser + Tree-sitter 10+ langs)"]
+    VM --> FS["fs.* & search.*\n(rg --json, glob, .gz, UTF-16/GBK)"]
+    VM --> AST["ast.*\n(go/parser + Tree-sitter + ast.search LRU)"]
     VM --> TX["edit.* & tx.*\n(Symbol Edits + Snapshot Rollback)"]
     VM --> SH["git.* & sh.*\n(Read-Only Git + Process-Tree Checks)"]
     VM --> MCP["tools.* & mcp.*\n(External & Plugin MCP Bridge)"]
-    VM --> ST["state.*\n(Session KV + Line Paging)"]
+    VM --> ST["state.*\n(state.ns Isolation + Fence-Safe Paging)"]
     VM -->|"<= 9,600 B UTF-8\n(Zero output.txt Spill)"| Agent
 ```
 
@@ -63,7 +63,7 @@ flowchart LR
 `AgyPTC` complements Antigravity's native tools rather than replacing them:
 
 - **Native `read_file` (in parallel)**: Reading 1–3 known small whole files (`<300` lines, 46 KB inline each without sharing PTC's 9.6 KB output budget).
-- **`mcp_agy-ptc_vm_exec` (`<15s` multi-step & verify chains)**: Codebase search (`search.rg`/`glob`), AST outlining (`ast.outline`/`ast.read`), multi-file atomic edits (`edit.apply` + `sh.checks`), read-only `git.*` (incl. historical `git.query("grep ...")`), and fast compile/lint/scoped unit checks.
+- **`mcp_agy-ptc_vm_exec` (`<15s` multi-step & verify chains)**: Codebase search (`search.rg`/`glob`), AST outlining & symbol search (`ast.outline`/`ast.read`/`ast.search`), multi-file atomic edits (`edit.apply` + `sh.checks`), read-only `git.*` (incl. historical `git.query("grep ...")`), and fast compile/lint/scoped unit checks.
 - **Native `run_command` + `manage_task` (`>15s` long/async jobs)**: Full integration/E2E suites, heavy builds (Gradle/Cargo/Docker), interactive commands, and `IsDaemon: true` servers—preserving live `/tasks` streaming and Reactive Wakeup.
 - **Compatible with [`rtk`](https://github.com/rtk-ai/rtk)**: `rtk` hooks `PreToolUse` on `run_command` only, never mutating structured stdout inside `AgyPTC`'s internal `sh.run`/`sh.exec` calls.
 
@@ -154,7 +154,7 @@ const [hits, testFiles, stat] = await Promise.all([
 ]);
 const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
-- `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })` (`2 MB` default, up to `16 MB` via `{ maxBytes }`; transparently gunzips `.gz` and decodes UTF-16LE/BE BOM logs)
+- `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })` (`2 MB` default, up to `16 MB` via `{ maxBytes }`; transparently gunzips `.gz`, decodes UTF-16LE/BE BOM, and auto-falls back to GBK/GB18030/Shift-JIS on non-UTF-8 files)
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)` (`sha256` default)
 - `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` (incl. `mtimeMs`) · `fs.list(path, { detail? })` (`string[]`) · `fs.tree(path, depth?)` (`string[]`)
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
@@ -165,8 +165,9 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 const outline = await ast.outline("pkg/sandbox/executor.go");
 const fn = await ast.read("pkg/sandbox/executor.go", "Executor.Execute");
 const sym = await ast.enclosingSymbol("pkg/sandbox/executor.go", 320);
+const matches = await ast.search("Execute", { path: "pkg/sandbox", kind: "method" });
 ```
-- Exact `go/parser` AST for Go + pure-Go **Tree-sitter** AST (`gotreesitter`) incl. class/impl methods across C, C++, Rust, Python, TypeScript, TSX, JavaScript, Java, Kotlin, C#, and Markdown.
+- Exact `go/parser` AST for Go + pure-Go **Tree-sitter** AST (`gotreesitter`) incl. class/impl methods across C, C++, Rust, Python, TypeScript, TSX, JavaScript, Java, Kotlin, C#, and Markdown, backed by a bounded mtime-validated LRU outline cache.
 
 ### Low-Token Edits (`edit.*`) & Opt-In Transactions (`tx.*`)
 Choose the lowest-token edit mode (`edit.apply` validates **every** hunk across all files before touching disk; keep edits on check failure so the next turn sends only the fix):
@@ -219,14 +220,15 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- Oversized outputs (`>9.6 KB`) auto-save to `state.get("__result_N")` with line-aligned paging (`print(state.page("__result_1", 2))`).
+- **Workspace-shared `state` & multi-agent isolation**: Ordinary `state` keys persist per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` total). Concurrent subagents or swarm workers sharing one `cwd` should isolate keys via `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; session spill handles (`__result_N` / `__last_result`) remain directly readable across namespaces.
+- Oversized outputs (`>9.6 KB`) auto-save to `state.get("__result_N")` with CommonMark fence-safe truncation, a structural `Digest`, and line-aligned paging (`print(state.page("__result_1", 2))`).
 - Discovers both global `~/.gemini/config/mcp_config.json` and enabled plugin `mcp_config.json` servers. Remote OAuth MCP servers managed privately by `agy` CLI fast-fail HTTP `401`/`403` with `NeedsApproval`, guiding the agent to call native `call_mcp_tool` directly without asking the user to re-login.
 
 ---
 
 ## Observability: App Sidecar & CLI Console
 
-- **Antigravity App Sidecar (`PTC Panel`)**: Open the **PTC Panel** tab in the Antigravity App auxiliary pane to inspect live execution feeds, per-capability trace timings, error categories, and doctor diagnostics.
+- **Antigravity App Sidecar (`PTC Panel`)**: Open the **PTC Panel** tab in the Antigravity App auxiliary pane to inspect live execution feeds, per-capability trace timings (with `CNL` canceled sibling traces excluded from failure rates), separated uncaught vs caught (`partial_op_error`) error categories, most-frequent error samples, a 4 MB tail-window truncation notice, and doctor diagnostics.
 - **Interactive Terminal TUI (`agy-ptc`)**:
 
 ```bash
@@ -234,7 +236,7 @@ agy-ptc logs                           # Open interactive live TUI console (diff
 agy-ptc errors                         # Open interactive TUI filtered directly to Errors
 agy-ptc logs --plain -f                # Plain CLI live-tail (auto-selected when piped or --json/--full/--id)
 agy-ptc logs --id <ptc_id>             # Inspect full source & op trace for a specific run ID
-agy-ptc stats                          # Aggregate error categories & capability hotspots
+agy-ptc stats --since 7d               # Aggregate savings, error categories & hotspots (--since 24h|7d|30d|all, --json)
 agy-ptc bench --recent 15              # Measure tool-per-turn & output.txt spill metrics from local transcripts
 agy-ptc doctor                         # Run MCP handshake, SessionStart hook, and strict agy plugin validation
 agy-ptc uninstall --purge              # Remove plugin installation, CLI binary, and all plugin_data/cache dirs
@@ -248,7 +250,7 @@ agy-ptc uninstall --purge              # Remove plugin installation, CLI binary,
 
 - **Settings-Aligned Permissions**: Honors `~/.gemini/antigravity-cli/settings.json` (`user Deny > built-in guard > user Ask > user Allow`). Set `AGY_PTC_STRICT_WORKSPACE=1` or `"allowNonWorkspaceAccess": false` to block all paths outside `cwd`.
 - **Credential & Self-Escalation Guards**: Blocks reads/writes to `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker/config.json`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.config/gh`, `~/.config/gcloud`, OAuth token stores, `.git/hooks`, `.git/config`, and requires approval before touching agent/MCP configs (`settings*.json`, `mcp_config.json`, `hooks.json`, `policy.json`) or shell startup profiles.
-- **Destructive Command Escalation (`NeedsApproval`)**: Recursive force deletes (`rm -rf`, `Remove-Item -Recurse -Force`), history/remote git mutations (`git push`, `reset --hard`, `clean -f`, `checkout -- .`, `branch -D`), disk/system commands, pipe-to-shell execution, and package/infra publishing throw `NeedsApproval` so native `run_command` can prompt the user.
+- **Destructive Command Escalation (`NeedsApproval`)**: Recursive force deletes (including long flags like `rm --recursive --force` and shell variable assignments/indirection, plus `Remove-Item -Recurse -Force`), history/remote git mutations (`git push`, `reset --hard`, `clean -f`, `checkout -- .`, `branch -D`), disk/system commands, pipe-to-shell execution, and package/infra publishing throw `NeedsApproval` so native `run_command` can prompt the user.
 - **Untrusted Workspace MCP Protection**: `<workspace>/.agents/mcp_config.json` is ignored unless explicitly trusted via `AGY_PTC_TRUST_WORKSPACE_MCP=1` or `"agyPtcTrustWorkspaceMcp": true` in `~/.gemini/config/agy-ptc/policy.json`.
 
 ---

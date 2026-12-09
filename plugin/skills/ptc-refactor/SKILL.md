@@ -15,11 +15,11 @@ description: >-
 Follow this 2-turn protocol (plus a small fix turn if checks fail) when refactoring symbols, signatures, or patterns across multiple files:
 
 1. **Turn 1 — Discovery & Impact Map (`mcp_agy-ptc_vm_exec`)**:
-   - Run `search.rg` + `ast.outlines` / `ast.enclosingSymbol` in one script.
+   - Run `search.rg` + `ast.search` / `ast.outlines` / `ast.enclosingSymbol` in one script.
    - Read exact symbol windows (`fs.read(file, { startLine, endLine })`) in sandbox memory.
-   - Persist the planned target list via `state.set("refactorTargets", targets)` and output a concise impact summary (`file`, `symbol`, `startLine..endLine`, `snippet`) via `print(...)` (preferred for readable multiline snippets) or `return`.
+   - Persist the planned target list via `state.set("refactorTargets", targets)` (when multiple subagents or swarm workers share one `cwd`, isolate keys with `state.ns("<role>").set("refactorTargets", targets)` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; per-key cap is `2,228,224 B` / `~2.1 MiB`) and output a concise impact summary (`file`, `symbol`, `startLine..endLine`, `snippet`) via `print(...)` (preferred for readable multiline snippets) or `return`.
 2. **Turn 2 — Low-Token Edit + Fast Checks (`mcp_agy-ptc_vm_exec`)**:
-   - Load `state.get("refactorTargets")`, pass multiline replacement code via `payloads` (`P.*`), and pick the lowest-token hunk per target:
+   - Load `state.get("refactorTargets")` (or `state.ns("<role>").get("refactorTargets")` / matching `namespace`), pass multiline replacement code via `payloads` (`P.*`), and pick the lowest-token hunk per target:
      - **Whole symbol rewrite**: `{ symbol: "Type::method", replaceSymbol: true, replacement: P.newFn }` (0 `target` tokens).
      - **Add new function/method**: `{ symbol: "NeighborOrClass", insert: "after" | "before" | "inside", replacement: P.newFn }` or `{ path, append: P.newFn }` (0 `target` tokens).
      - **Interior block**: `{ symbol?, target: "<start line>", endTarget: "<end line>", replacement: P.newBlock }`.

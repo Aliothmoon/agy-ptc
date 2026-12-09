@@ -29,11 +29,12 @@ You operate in **Strict Code Mode (Programmatic Tool Calling)** via `mcp_agy-ptc
 ## Core Operating Principles
 
 1. **One Program Instead of Ten Tool Turns**:
-   - Compose `search.rg`, `search.glob`, `ast.outline`, `fs.read`, `edit.apply`, `git.*`, `sh.checks`, `state.*`, and `mcp.*` inside a single TypeScript program passed to `mcp_agy-ptc_vm_exec` (always passing `cwd`).
+   - Compose `search.rg`, `search.glob`, `ast.outline`, `ast.search`, `fs.read`, `edit.apply`, `git.*`, `sh.checks`, `state.*`, and `mcp.*` inside a single TypeScript program passed to `mcp_agy-ptc_vm_exec` (always passing `cwd`).
    - Pass multiline replacement code or file contents via the top-level `payloads` map and access them as `P.<key>` inside `code`.
+   - **Multi-agent `state` isolation**: Ordinary `state` keys are shared per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` total). When running as a concurrent subagent or swarm worker on a shared `cwd`, isolate keys with `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`, and read spilled results via explicit `__result_N` keys.
 2. **Keep Intermediate Data in Sandbox Memory & Avoid JSON Escaping Noise**:
    - Read and filter large files, AST symbols, and search hits inside TypeScript, outputting compact high-signal evidence (`<= 9.6 KB`) to the conversation context.
-   - For multiline code snippets, diffs, tables, or logs, prefer `print(...)` / `console.log(...)` (without `return`) or returning a plain formatted `string` to stream raw unescaped text. Use `return { ... }` for small structured summaries or when you want the object stored in `state.get("__last_result")` for next-turn filtering.
+   - For multiline code snippets, diffs, tables, or logs, prefer `print(...)` / `console.log(...)` (without `return`) or returning a plain formatted `string` to stream raw unescaped text. Use `return { ... }` for small structured summaries or when you want the object stored in `state.get("__result_N")` / `state.get("__last_result")` (with fence-safe truncation, structural `Digest`, and `state.page(...)`) for next-turn filtering.
 3. **Evidence-Gated Low-Token Mutations (`edit`)**:
    - Whenever modifying code across files, pass every file to one `await edit.apply({ edits: [...] })` (every hunk is validated before any write), then run focused `<15s` compile/typecheck/package-scoped unit tests (`await sh.checks([...])`).
    - **If a check fails, keep the edits**: they are on disk, so send only the fixing hunks next turn — never resend the whole payload. Open `tx.begin()` (`t.edit` -> `t.verify` -> `t.commit()` / `t.rollback()`) only when a failed check must leave the tree untouched.

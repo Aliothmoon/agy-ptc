@@ -29,25 +29,25 @@ agy plugin install https://github.com/Aliothmoon/agy-ptc/tree/main/plugin
 | **Subagent** | `ptc` | Dedicated Code Mode agent for codebase exploration, AST analysis, multi-file edits, and fast checks |
 | **Rule** | `rules/AGENTS.md` | Routing heuristics between `mcp_agy-ptc_vm_exec`, `read_file`, and async `run_command` tasks |
 | **Hook** | `SessionStart` | Injects a compact workspace snapshot on session startup |
-| **Sidecar UI** | `AgyPTC` (`PTC Panel`) | Live execution monitor, op-level trace inspector, error breakdown, and health check panel |
+| **Sidecar UI** | `AgyPTC` (`PTC Panel`) | Live execution monitor, op-level trace inspector (`CNL` canceled traces), separated uncaught vs caught-probe breakdown, most-frequent error samples, 4 MB tail-window notice, and health check panel |
 
 ---
 
 ## Sandbox Capabilities at a Glance
 
 - **`search`**: `search.rg(pattern, { path?, glob?, literal?, contextLines?, filesOnly?, count? })`, `search.glob(pattern, { path?, detail? })`
-- **`ast`**: Exact Go `go/parser` + Tree-sitter symbol outlines (`ast.outline`, `ast.outlines`, `ast.read(path, "Type::method")`, `ast.enclosingSymbol`) across Go, C/C++, Rust, Python, TypeScript/JS, Java, Kotlin, C#, and Markdown
-- **`fs`**: `fs.read` (supports line ranges, `tail`, `.gz`, and UTF-16 BOM logs), `fs.cat`, `fs.write`, `fs.bytes`, `fs.hash`, `fs.stat`, `fs.list`, `fs.tree`
+- **`ast`**: Exact Go `go/parser` + Tree-sitter symbol outlines with bounded LRU cache (`ast.outline`, `ast.outlines`, `ast.read(path, "Type::method")`, `ast.enclosingSymbol`, `ast.search`) across Go, C/C++, Rust, Python, TypeScript/JS, Java, Kotlin, C#, and Markdown
+- **`fs`**: `fs.read` (supports line ranges, `tail`, `.gz`, UTF-16 BOM, and Windows GBK/GB18030/Shift-JIS fallback), `fs.cat`, `fs.write`, `fs.bytes`, `fs.hash`, `fs.stat`, `fs.list`, `fs.tree`
 - **`edit` & `tx`**: Low-token symbol & anchor edits (`edit.apply`, `edit.replaceSymbol`, `edit.insertSymbol`, `edit.replace`) plus opt-in transactional rollback (`tx.begin() -> edit -> verify -> commit`)
 - **`git` & `sh`**: Structured read-only `git.*` (`status`, `diff`, `log`, `show`, `blame`, `query` incl. `grep`) and process-tree-managed `<15s` checks (`sh.exec`, `sh.run`, `sh.checks`)
-- **`state` & `mcp`**: Cross-turn in-memory KV store with automatic output paging (`state.page`) and external MCP client bridging (`tools.search`, `mcp.<server>.<tool>`)
+- **`state` & `mcp`**: Cross-turn persistent KV store with `state.ns("<role>")` / `namespace` isolation for concurrent subagents (`2.1 MiB` per key / `8 MiB` workspace cap), CommonMark fence-safe truncation + `SpillDigest` paging (`state.page`), and external MCP client bridging (`tools.search`, `mcp.<server>.<tool>`)
 
 ---
 
 ## Security & Guardrails
 
 - **Workspace confinement**: Writes outside the active workspace and reads/writes to sensitive credential paths (`~/.ssh`, `~/.aws`, cloud tokens, etc.) are blocked by policy.
-- **Explicit escalation (`NeedsApproval`)**: Destructive commands (`rm -rf`, `git push`, `git reset --hard`, `git clean -f`) and agent/MCP configuration edits are never executed inside the sandbox; they surface `NeedsApproval` so native tools can prompt for user confirmation.
+- **Explicit escalation (`NeedsApproval`)**: Destructive commands (recursive force deletes including long flags and shell variable indirection, `git push`, `git reset --hard`, `git clean -f`) and agent/MCP configuration edits are never executed inside the sandbox; they surface `NeedsApproval` so native tools can prompt for user confirmation.
 - **Process-tree & daemon safety**: Timed-out commands terminate child process trees cleanly while preserving shared host build/device daemons (such as `adb`, `sccache`, and `mspdbsrv`).
 
 ---

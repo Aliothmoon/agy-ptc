@@ -36,7 +36,7 @@
 | :--- | :--- | :--- |
 | **搜索 -> 分析 -> 修改 -> 验证链路** | 6～15 次串行 LLM 回合往返 | **1～2 个回合**（循环与分支在 `<5ms` 本地 TS 沙箱内完成） |
 | **上下文窗口占用** | 每次 grep 与文件切片原样堆积进历史 | 中间数据留在沙箱内存（单文件最高 16 MB，`sh.run` 8 MB），仅返回 `<= 9.6 KB` 摘要 |
-| **MCP `>10 KB` `output.txt` 落盘惩罚** | 超长输出被迫落盘，多花 1 个回合读取 | **0 磁盘溢出** — 超长文本存入 `state.get("__result_N")` 按行分页查看 |
+| **MCP `>10 KB` `output.txt` 落盘惩罚** | 超长输出被迫落盘，多花 1 个回合读取 | **0 磁盘溢出** — 代码围栏安全截断 + 结构化 `SpillDigest` 摘要，超长文本存入 `state.get("__result_N")` 按行分页 |
 | **低 Token 跨文件重构** | 每次 `edit_file` 需回显几十行原代码做定位 | **`edit.replaceSymbol` / `edit.insertSymbol`（`0` target token）** + 写前全量校验 & 可选 `tx.begin()` 失败自动回滚 |
 | **子进程防卡死与守护进程兼容** | 容易拖死回合、残留孤儿进程或误杀宿主机 `adb` | **动态放宽超时（`20s`..`120s`）+ 递归清进程树**，同时保留宿主机共享守护进程（`adb`、`sccache`、`mspdbsrv`） |
 | **外部运行时依赖** | 依赖重型 Python / Deno / Docker 沙箱 | **零配置纯静态 Go 单文件（`CGO_ENABLED=0`）**，内嵌 `esbuild` + `goja` + `gotreesitter` |
@@ -47,14 +47,14 @@
 
 ```mermaid
 flowchart LR
-    Agent["Antigravity Agent"] -->|"mcp_agy-ptc_vm_exec\n{ cwd, code, payloads?, timeoutMs? }"| Compiler["esbuild TS -> ES2020\n(<1ms 编译 + VLQ 行号映射)"]
+    Agent["Antigravity Agent"] -->|"mcp_agy-ptc_vm_exec\n{ cwd, code, payloads?, namespace?, timeoutMs? }"| Compiler["esbuild TS -> ES2020\n(<1ms 编译 + VLQ 行号映射)"]
     Compiler --> VM["隔离 goja JS 沙箱\n(异步事件循环 + 超时看门狗)"]
-    VM --> FS["fs.* & search.*\n(rg --json, glob, .gz, UTF-16)"]
-    VM --> AST["ast.*\n(go/parser + Tree-sitter 10+ 语言)"]
+    VM --> FS["fs.* & search.*\n(rg --json, glob, .gz, UTF-16/GBK)"]
+    VM --> AST["ast.*\n(go/parser + Tree-sitter + ast.search 缓存)"]
     VM --> TX["edit.* & tx.*\n(符号级修改 + 快照自动回滚)"]
     VM --> SH["git.* & sh.*\n(只读 Git + 受控进程树校验)"]
     VM --> MCP["tools.* & mcp.*\n(全局与插件 MCP 桥接)"]
-    VM --> ST["state.*\n(跨回合状态 + 行级分页)"]
+    VM --> ST["state.*\n(state.ns 命名空间隔离 + 围栏安全分页)"]
     VM -->|"<= 9,600 B UTF-8\n(零 output.txt 溢出)"| Agent
 ```
 
@@ -63,7 +63,7 @@ flowchart LR
 `AgyPTC` 与 Antigravity 原生工具互补协作：
 
 - **原生 `read_file`（并行调用）**：直接读取 1～3 个已知的完整小文件（`<300` 行，单次 46 KB 内联额度，不占用 PTC 的 9.6 KB 输出预算）。
-- **`mcp_agy-ptc_vm_exec`（`<15s` 多步编排与快速校验）**：代码搜索（`search.rg`/`glob`）、AST 符号定位与按符号读取（`ast.outline`/`ast.read`）、多文件原子编辑（`edit.apply` + `sh.checks`）、只读 `git.*`（含历史提交 `git.query("grep ...")`）及快速编译/类型检查/单包单测。
+- **`mcp_agy-ptc_vm_exec`（`<15s` 多步编排与快速校验）**：代码搜索（`search.rg`/`glob`）、AST 符号检索与按符号读取（`ast.outline`/`ast.read`/`ast.search`）、多文件原子编辑（`edit.apply` + `sh.checks`）、只读 `git.*`（含历史提交 `git.query("grep ...")`）及快速编译/类型检查/单包单测。
 - **原生 `run_command` + `manage_task`（`>15s` 长耗时与常驻服务）**：全量集成测试/E2E、重型构建（Gradle/Cargo/Docker）、交互式命令及 `IsDaemon: true` 常驻服务——完整保留 `/tasks` 实时日志流与完成自动唤醒（Reactive Wakeup）。
 - **与 [`rtk`](https://github.com/rtk-ai/rtk) 零冲突共存**：`rtk` 仅拦截顶层 `run_command`，不会篡改 `AgyPTC` 内部子进程的结构化标准输出。
 
@@ -154,7 +154,7 @@ const [hits, testFiles, stat] = await Promise.all([
 ]);
 const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
-- `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })`（默认 `2 MB`，传 `{ maxBytes }` 最高 `16 MB`；自动解压 `.gz` 文本并透明解码 Windows PowerShell 生成的 UTF-16LE/BE BOM 日志）
+- `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })`（默认 `2 MB`，传 `{ maxBytes }` 最高 `16 MB`；自动解压 `.gz` 文本、透明解码 UTF-16LE/BE BOM 日志，并对非 UTF-8 文件自动回退解码 GBK/GB18030/Shift-JIS）
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)`（默认 `sha256`）
 - `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)`（含数值 `mtimeMs`）· `fs.list(path, { detail? })`（`string[]`）· `fs.tree(path, depth?)`（`string[]`）
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
@@ -165,8 +165,9 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 const outline = await ast.outline("pkg/sandbox/executor.go");
 const fn = await ast.read("pkg/sandbox/executor.go", "Executor.Execute");
 const sym = await ast.enclosingSymbol("pkg/sandbox/executor.go", 320);
+const matches = await ast.search("Execute", { path: "pkg/sandbox", kind: "method" });
 ```
-- Go 采用标准库 `go/parser` 精确解析；C、C++、Rust、Python、TypeScript、TSX、JavaScript、Java、Kotlin、C# 与 Markdown 采用纯 Go **Tree-sitter**（`gotreesitter`）精确提取函数、类与方法边界。
+- Go 采用标准库 `go/parser` 精确解析；C、C++、Rust、Python、TypeScript、TSX、JavaScript、Java、Kotlin、C# 与 Markdown 采用纯 Go **Tree-sitter**（`gotreesitter`）精确提取函数、类与方法边界，并内置按 mtime 校验的有界 LRU 大纲缓存。
 
 ### 低 Token 原子编辑（`edit.*`）与按需事务回滚（`tx.*`）
 默认使用 `edit.apply` 一次性提交所有文件修改（写入前先完成全部文件 hunk 校验；若后续 `sh.checks` 失败则保留磁盘修改，下一轮只需发增量补丁）：
@@ -218,14 +219,15 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- 超长输出（`>9.6 KB`）自动存入 `state.get("__result_N")` 并按整行分页（`print(state.page("__result_1", 2))`）。
+- **工作区共享与多智能体隔离**：普通 `state` 键值按工作区持久化共享（单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区总上限 `8 MiB`）。多并发子智能体或 swarm 共享同一 `cwd` 时，请使用 `state.ns("<role>")` 或在 `mcp_agy-ptc_vm_exec` 传入 `namespace: "<role>"` 隔离键空间；溢出句柄（`__result_N` / `__last_result`）在命名空间内仍可直接读取与分页。
+- 超长输出（`>9.6 KB`）自动存入 `state.get("__result_N")`，提供 CommonMark 代码围栏安全截断、结构化 `Digest` 摘要与整行分页（`print(state.page("__result_1", 2))`）。
 - 自动发现全局 `~/.gemini/config/mcp_config.json` 与已启用插件的 `mcp_config.json`；对于由 `agy` CLI 私有托管 OAuth 凭据的远程 MCP 服务（如 `sentry`），遇到 HTTP `401`/`403` 时快速返回 `NeedsApproval`，引导模型直接走宿主原生 `call_mcp_tool`（无需重登）。
 
 ---
 
 ## 可观测性：桌面端 Sidecar 面板与终端 TUI
 
-- **Antigravity 桌面端面板（`PTC Panel`）**：在 Antigravity App 右侧辅助面板打开 **PTC Panel**，即可实时查看执行流、单次能力耗时分解、错误分类占比与健康自检。
+- **Antigravity 桌面端面板（`PTC Panel`）**：在 Antigravity App 右侧辅助面板打开 **PTC Panel**，即可实时查看执行流、单次能力耗时分解（级联取消标记为 `CNL` 且不计入失败率）、未捕获错误与已捕获探查（`partial_op_error`）分离统计、最高频错误样例、超过 4 MB 尾窗时的截断提示及健康自检。
 - **终端交互式监控（`agy-ptc` CLI）**：
 
 ```bash
@@ -233,7 +235,7 @@ agy-ptc logs                           # 打开交互式实时 TUI 面板（文�
 agy-ptc errors                         # 打开交互式 TUI 并直接切到 Errors 过滤页
 agy-ptc logs --plain -f                # 纯文本实时流式追踪
 agy-ptc logs --id <ptc_id>             # 查看指定运行 ID 的完整源码与调用链明细
-agy-ptc stats                          # 统计错误分类占比与高频失败能力热点
+agy-ptc stats --since 7d               # 统计回合节省、错误分类与热点能力（支持 --since 24h|7d|30d|all、--json）
 agy-ptc bench --recent 15              # 分析本地 Antigravity 会话日志的回合压缩率与 0 溢出指标
 agy-ptc doctor                         # 执行 MCP 握手、SessionStart 延迟与 agy --strict 插件体检
 agy-ptc uninstall --purge              # 完整卸载插件、CLI 二进制与全部 plugin_data/cache 数据目录
@@ -247,7 +249,7 @@ agy-ptc uninstall --purge              # 完整卸载插件、CLI 二进制与�
 
 - **对齐宿主权限配置**：自动读取 `~/.gemini/antigravity-cli/settings.json`（优先级：`用户 Deny > 内置护栏 > 用户 Ask > 用户 Allow`）。设置 `AGY_PTC_STRICT_WORKSPACE=1` 或 `"allowNonWorkspaceAccess": false` 可强制锁定仅访问当前工作区。
 - **凭据与防自提权保护**：基于符号链接解析拦截 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.docker/config.json`、`~/.git-credentials`、`~/.netrc`、`~/.npmrc`、`~/.config/gh`、`~/.config/gcloud`、OAuth 凭据文件、`.git/hooks`、`.git/config` 的读写；修改任何 Agent/MCP 配置文件（`settings*.json`、`mcp_config.json`、`hooks.json`、`policy.json`）或 shell 启动脚本均强制要求审批。
-- **高危命令升级审批（`NeedsApproval`）**：递归强删（`rm -rf`、`Remove-Item -Recurse -Force`）、发布或丢弃工作的 Git 操作（`git push`、`reset --hard`、`clean -f`、`checkout -- .`、`branch -D`）、磁盘/系统命令、管道远程执行及包发布操作均不会在沙箱内直接运行，而是抛出 `NeedsApproval` 交由原生 `run_command` 弹窗确认。
+- **高危命令升级审批（`NeedsApproval`）**：递归强删（含 `rm --recursive --force` 长参数、shell 变量间接展开及 `Remove-Item -Recurse -Force`）、发布或丢弃工作的 Git 操作（`git push`、`reset --hard`、`clean -f`、`checkout -- .`、`branch -D`）、磁盘/系统命令、管道远程执行及包发布操作均不会在沙箱内直接运行，而是抛出 `NeedsApproval` 交由原生 `run_command` 弹窗确认。
 - **工作区 MCP 默认隔离**：默认忽略不受信任的 `<workspace>/.agents/mcp_config.json`，除非显式设置 `AGY_PTC_TRUST_WORKSPACE_MCP=1` 或在 `~/.gemini/config/agy-ptc/policy.json` 中开启 `"agyPtcTrustWorkspaceMcp": true`。
 
 ---
