@@ -857,3 +857,76 @@ console.log(JSON.stringify({ fullTrunc: full.truncated, smallTrunc: small.trunca
 		}
 	}
 }
+
+func TestSidecarReadJsonlWindowBackfillsRotatedBackup(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	tmp := t.TempDir()
+	bakPath := filepath.Join(tmp, "executions.jsonl.1")
+	curPath := filepath.Join(tmp, "executions.jsonl")
+
+	bakLines := strings.Join([]string{
+		`{"id":"b1","timestamp":"2026-12-10T10:00:00Z","status":"ok"}`,
+		`{"id":"b2","timestamp":"2026-12-11T10:00:00Z","status":"ok"}`,
+		`{"id":"b3","timestamp":"2026-12-12T10:00:00Z","status":"ok"}`,
+	}, "\n") + "\n"
+	// Overlap b3 to verify dedupe across rotation boundary.
+	curLines := strings.Join([]string{
+		`{"id":"b3","timestamp":"2026-12-12T10:00:00Z","status":"ok"}`,
+		`{"id":"c1","timestamp":"2026-12-13T01:00:00Z","status":"ok"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(bakPath, []byte(bakLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(curPath, []byte(curLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	serverPath := filepath.Join("..", "..", "plugin", "sidecars", "ptc_panel", "server.mjs")
+	absServer, err := filepath.Abs(serverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+import { pathToFileURL } from 'node:url';
+const [serverPath, curPath] = process.argv.slice(1);
+const mod = await import(pathToFileURL(serverPath).href);
+const full = mod.readJsonlWindow(curPath, 4096);
+const capped = mod.readJsonlWindow(curPath, 190);
+console.log(JSON.stringify({
+  fullIds: full.entries.map(e => e.id),
+  fullTrunc: full.truncated,
+  fullSize: full.fileSizeBytes,
+  cappedIds: capped.entries.map(e => e.id),
+  cappedTrunc: capped.truncated,
+  cappedSize: capped.fileSizeBytes,
+}));
+`
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script, absServer, curPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node rotated window test failed: %v\n%s", err, out)
+	}
+	var res struct {
+		FullIDs     []string `json:"fullIds"`
+		FullTrunc   bool     `json:"fullTrunc"`
+		FullSize    int      `json:"fullSize"`
+		CappedIDs   []string `json:"cappedIds"`
+		CappedTrunc bool     `json:"cappedTrunc"`
+		CappedSize  int      `json:"cappedSize"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		t.Fatalf("unmarshal failed: %v\nraw: %s", err, out)
+	}
+	if res.FullTrunc || res.FullSize != len(bakLines)+len(curLines) {
+		t.Fatalf("unexpected full window meta: %+v", res)
+	}
+	if strings.Join(res.FullIDs, ",") != "b1,b2,b3,c1" {
+		t.Fatalf("expected deduplicated b1,b2,b3,c1, got %v", res.FullIDs)
+	}
+	if !res.CappedTrunc || res.CappedSize != len(bakLines)+len(curLines) || len(res.CappedIDs) < 2 || res.CappedIDs[len(res.CappedIDs)-1] != "c1" {
+		t.Fatalf("expected truncated backfill ending at c1, got %+v", res)
+	}
+}

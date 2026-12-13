@@ -101,64 +101,108 @@ function readJsonSafe(filePath, fallback = null) {
 
 const jsonlTailCache = new Map();
 
-// Streams only the trailing `<= maxBytes` slice from disk and memoizes by (mtimeMs, size)
+function safeStat(filePath) {
+  try {
+    if (!existsSync(filePath)) return null;
+    return statSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function readSingleJsonlTail(filePath, fileSize, maxBytes) {
+  if (!fileSize || maxBytes <= 0) return [];
+  const offset = Math.max(0, fileSize - maxBytes);
+  const len = fileSize - offset;
+  const buf = Buffer.allocUnsafe(len);
+  const fd = openSync(filePath, 'r');
+  let bytesRead = 0;
+  try {
+    while (bytesRead < len) {
+      const n = readSync(fd, buf, bytesRead, len - bytesRead, offset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  let raw = buf.subarray(0, bytesRead).toString('utf-8');
+  if (offset > 0) {
+    const nl = raw.indexOf('\n');
+    raw = nl >= 0 ? raw.slice(nl + 1) : '';
+  }
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      entries.push(JSON.parse(trimmed));
+    } catch {}
+  }
+  return entries;
+}
+
+// Streams only the trailing `<= maxBytes` slice from disk (backfilling from rotated `.1` backup
+// when the active log file is smaller than `maxBytes`) and memoizes by (mtimeMs, size)
 // so 2.5s UI polling performs 0 disk reads and 0 JSON parses while idle.
 export function readJsonlWindow(filePath, maxBytes = 4 * 1024 * 1024) {
   try {
-    if (!existsSync(filePath)) return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
-    const st = statSync(filePath);
-    if (st.size === 0) return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
+    const curSt = safeStat(filePath);
+    const bakPath = `${filePath}.1`;
+    const bakSt = safeStat(bakPath);
+    const curSize = curSt ? curSt.size : 0;
+    const bakSize = bakSt ? bakSt.size : 0;
+    const totalSize = curSize + bakSize;
+    if (totalSize === 0) return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
 
+    const curMtime = curSt ? curSt.mtimeMs : 0;
+    const bakMtime = bakSt ? bakSt.mtimeMs : 0;
     const cached = jsonlTailCache.get(filePath);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.maxBytes === maxBytes) {
+    if (
+      cached &&
+      cached.curMtime === curMtime &&
+      cached.curSize === curSize &&
+      cached.bakMtime === bakMtime &&
+      cached.bakSize === bakSize &&
+      cached.maxBytes === maxBytes
+    ) {
       return {
         entries: cached.entries,
-        fileSizeBytes: st.size,
+        fileSizeBytes: totalSize,
         windowBytes: maxBytes,
-        truncated: st.size > maxBytes,
+        truncated: totalSize > maxBytes,
       };
     }
 
-    const offset = Math.max(0, st.size - maxBytes);
-    const len = st.size - offset;
-    const buf = Buffer.allocUnsafe(len);
-    const fd = openSync(filePath, 'r');
-    let bytesRead = 0;
-    try {
-      while (bytesRead < len) {
-        const n = readSync(fd, buf, bytesRead, len - bytesRead, offset + bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
+    let entries = [];
+    if (curSize >= maxBytes) {
+      entries = readSingleJsonlTail(filePath, curSize, maxBytes);
+    } else {
+      const curEntries = curSize > 0 ? readSingleJsonlTail(filePath, curSize, curSize) : [];
+      const bakEntries = bakSize > 0 ? readSingleJsonlTail(bakPath, bakSize, maxBytes - curSize) : [];
+      if (bakEntries.length > 0 && curEntries.length > 0) {
+        const seen = new Set();
+        for (const e of [...bakEntries, ...curEntries]) {
+          const key = e.id ? `${e.id}:${e.timestamp || ''}` : '';
+          if (key && seen.has(key)) continue;
+          if (key) seen.add(key);
+          entries.push(e);
+        }
+      } else {
+        entries = bakEntries.length > 0 ? bakEntries : curEntries;
       }
-    } finally {
-      closeSync(fd);
-    }
-
-    let raw = buf.subarray(0, bytesRead).toString('utf-8');
-    if (offset > 0) {
-      const nl = raw.indexOf('\n');
-      raw = nl >= 0 ? raw.slice(nl + 1) : '';
-    }
-
-    const entries = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        entries.push(JSON.parse(trimmed));
-      } catch {}
     }
 
     if (jsonlTailCache.size >= 16 && !jsonlTailCache.has(filePath)) {
       const oldestKey = jsonlTailCache.keys().next().value;
       if (oldestKey) jsonlTailCache.delete(oldestKey);
     }
-    jsonlTailCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, maxBytes, entries });
+    jsonlTailCache.set(filePath, { curMtime, curSize, bakMtime, bakSize, maxBytes, entries });
     return {
       entries,
-      fileSizeBytes: st.size,
+      fileSizeBytes: totalSize,
       windowBytes: maxBytes,
-      truncated: offset > 0,
+      truncated: totalSize > maxBytes,
     };
   } catch {
     return { entries: [], fileSizeBytes: 0, windowBytes: maxBytes, truncated: false };
