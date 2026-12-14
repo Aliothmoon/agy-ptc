@@ -930,3 +930,96 @@ console.log(JSON.stringify({
 		t.Fatalf("expected truncated backfill ending at c1, got %+v", res)
 	}
 }
+
+func TestLaunchScriptSkipsDirectoryCollision(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	tmp := t.TempDir()
+	binName := "agy-ptc"
+	if runtime.GOOS == "windows" {
+		binName = "agy-ptc.exe"
+	}
+
+	// Simulate `~/.gemini/config/plugins/agy-ptc/scripts/launch.mjs` where `path.resolve(__dirname, "..", "..", binName)`
+	// resolves to the plugin root directory itself.
+	pluginDir := filepath.Join(tmp, "plugins", binName)
+	scriptsDir := filepath.Join(pluginDir, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launchSrc, err := os.ReadFile(filepath.Join("..", "..", "plugin", "scripts", "launch.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiedLaunch := filepath.Join(scriptsDir, "launch.mjs")
+	if err := os.WriteFile(copiedLaunch, launchSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestSrc, err := os.ReadFile(filepath.Join("..", "..", "plugin", "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), manifestSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// On POSIX, also place a non-executable file at scripts/agy-ptc to verify X_OK filtering.
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(scriptsDir, binName), []byte("not executable\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Place a decoy directory named <binName> on PATH to ensure findOnPath skips directories too.
+	fakePathDir := filepath.Join(tmp, "fake-path")
+	if err := os.MkdirAll(filepath.Join(fakePathDir, binName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build real agy-ptc binary into ${PLUGIN_DATA}/bin/<binName> with matching .version stamp.
+	dataDir := filepath.Join(tmp, "data")
+	dataBinDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(dataBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataBin := filepath.Join(dataBinDir, binName)
+	build := exec.Command("go", "build", "-o", dataBin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(manifestSrc, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataBinDir, ".version"), []byte(manifest.Version+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run without AGY_PTC_SKIP_LOCAL and without AGY_PTC_BIN: must skip pluginDir and fake-path dir,
+	// falling through to ${PLUGIN_DATA}/bin/<binName>.
+	cmd := exec.Command(nodeBin, copiedLaunch, "--version", "--data-dir", dataDir)
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		k := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+		if k == "AGY_PTC_BIN" || k == "AGY_PTC_SKIP_LOCAL" || k == "AGY_PTC_SKIP_PATH" || k == "PLUGIN_DATA" || k == "PATH" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"PATH="+fakePathDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"PLUGIN_DATA="+dataDir,
+	)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("launch.mjs failed to skip directory collision: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "agy-ptc") {
+		t.Fatalf("expected version output from dataDir binary, got: %s", out)
+	}
+}

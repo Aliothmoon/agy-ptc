@@ -2,7 +2,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -51,9 +53,13 @@ function resolveDataDir(cliArgs) {
   return path.join(homedir(), ".gemini", "antigravity-cli", "plugin_data", "agy-ptc");
 }
 
-function isRegularFile(p) {
+function isExecutableFile(p) {
   try {
-    return statSync(p).isFile();
+    if (!statSync(p).isFile()) return false;
+    if (process.platform !== "win32") {
+      accessSync(p, fsConstants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -66,14 +72,14 @@ function findOnPath(exeName) {
     const dir = rawDir.trim().replace(/^"|"$/g, "");
     if (!dir) continue;
     const cand = path.join(dir, exeName);
-    if (isRegularFile(cand)) return cand;
+    if (isExecutableFile(cand)) return cand;
   }
   return "";
 }
 
 // Returns an immediately usable binary path, or "" when Marketplace first-run / version-upgrade bootstrap is needed.
 function resolveExistingBinary(dataDir) {
-  if (process.env.AGY_PTC_BIN && isRegularFile(process.env.AGY_PTC_BIN)) {
+  if (process.env.AGY_PTC_BIN && isExecutableFile(process.env.AGY_PTC_BIN)) {
     return process.env.AGY_PTC_BIN;
   }
   if (process.env.AGY_PTC_SKIP_LOCAL !== "1") {
@@ -82,7 +88,7 @@ function resolveExistingBinary(dataDir) {
       path.resolve(__dirname, "..", "..", binName),
     ];
     for (const candidate of localCandidates) {
-      if (isRegularFile(candidate)) {
+      if (isExecutableFile(candidate)) {
         return candidate;
       }
     }
@@ -91,7 +97,7 @@ function resolveExistingBinary(dataDir) {
   const { version: manifestVer } = readManifestMeta();
   const dataBin = path.join(dataDir, "bin", binName);
   const verStampPath = path.join(dataDir, "bin", ".version");
-  if (isRegularFile(dataBin)) {
+  if (isExecutableFile(dataBin)) {
     let stampedVer = "";
     try {
       stampedVer = readFileSync(verStampPath, "utf8").trim();
@@ -288,7 +294,7 @@ async function ensureBootstrappedBinary(dataDir) {
     return dstBin;
   } catch (err) {
     // Offline fallback: if an older bootstrapped binary already exists in PLUGIN_DATA/bin, keep running instead of breaking.
-    if (existsSync(dstBin) && !String(err?.message || "").includes("SHA-256 mismatch")) {
+    if (isExecutableFile(dstBin) && !String(err?.message || "").includes("SHA-256 mismatch")) {
       process.stderr.write(`[agy-ptc] warning: update to v${version} skipped (${err.message}); using cached binary\n`);
       return dstBin;
     }
