@@ -51,6 +51,14 @@ function resolveDataDir(cliArgs) {
   return path.join(homedir(), ".gemini", "antigravity-cli", "plugin_data", "agy-ptc");
 }
 
+function isRegularFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function findOnPath(exeName) {
   if (process.env.AGY_PTC_SKIP_PATH === "1") return "";
   const pathEnv = process.env.PATH || process.env.Path || "";
@@ -58,14 +66,14 @@ function findOnPath(exeName) {
     const dir = rawDir.trim().replace(/^"|"$/g, "");
     if (!dir) continue;
     const cand = path.join(dir, exeName);
-    if (existsSync(cand)) return cand;
+    if (isRegularFile(cand)) return cand;
   }
   return "";
 }
 
 // Returns an immediately usable binary path, or "" when Marketplace first-run / version-upgrade bootstrap is needed.
 function resolveExistingBinary(dataDir) {
-  if (process.env.AGY_PTC_BIN && existsSync(process.env.AGY_PTC_BIN)) {
+  if (process.env.AGY_PTC_BIN && isRegularFile(process.env.AGY_PTC_BIN)) {
     return process.env.AGY_PTC_BIN;
   }
   if (process.env.AGY_PTC_SKIP_LOCAL !== "1") {
@@ -74,7 +82,7 @@ function resolveExistingBinary(dataDir) {
       path.resolve(__dirname, "..", "..", binName),
     ];
     for (const candidate of localCandidates) {
-      if (existsSync(candidate)) {
+      if (isRegularFile(candidate)) {
         return candidate;
       }
     }
@@ -83,7 +91,7 @@ function resolveExistingBinary(dataDir) {
   const { version: manifestVer } = readManifestMeta();
   const dataBin = path.join(dataDir, "bin", binName);
   const verStampPath = path.join(dataDir, "bin", ".version");
-  if (existsSync(dataBin)) {
+  if (isRegularFile(dataBin)) {
     let stampedVer = "";
     try {
       stampedVer = readFileSync(verStampPath, "utf8").trim();
