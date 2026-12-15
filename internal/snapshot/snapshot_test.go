@@ -3,6 +3,7 @@ package snapshot
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -247,5 +248,20 @@ func TestBuildWorkspaceSnapshotLayoutBudgetEdgeCases(t *testing.T) {
 		}
 	} else {
 		t.Fatalf("expected Layout section in full snapshot, got:\n%s", full)
+	}
+}
+
+func TestFormatGitSummaryKeepsBranchAndCommitsWhenStatusFails(t *testing.T) {
+	log := []byte("abc123 fix: x\ndef456 feat: y\n")
+	got := formatGitSummary(nil, errors.New("signal: killed"), []byte("main\n"), log)
+	if got != "Git: main | status unavailable | recent: abc123 fix: x ; def456 feat: y" {
+		t.Fatalf("unexpected fallback summary: %q", got)
+	}
+	if got := formatGitSummary(nil, errors.New("not a git repository"), nil, nil); got != "" {
+		t.Fatalf("expected empty summary outside git, got %q", got)
+	}
+	ok := formatGitSummary([]byte("## main...origin/main\n M a.go\n"), nil, []byte("main\n"), log)
+	if !strings.HasPrefix(ok, "Git: main...origin/main | 1 dirty (M a.go) | recent: abc123") {
+		t.Fatalf("unexpected normal summary: %q", ok)
 	}
 }

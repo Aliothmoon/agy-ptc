@@ -77,10 +77,11 @@ function findOnPath(exeName) {
   return "";
 }
 
-// Returns an immediately usable binary path, or "" when Marketplace first-run / version-upgrade bootstrap is needed.
-function resolveExistingBinary(dataDir) {
+// Returns { path, stale }. path is immediately usable ("" when Marketplace first-run bootstrap is needed);
+// stale marks a PLUGIN_DATA binary whose .version lags plugin.json: serve it now, refresh in the background.
+function resolveBinary(dataDir) {
   if (process.env.AGY_PTC_BIN && isExecutableFile(process.env.AGY_PTC_BIN)) {
-    return process.env.AGY_PTC_BIN;
+    return { path: process.env.AGY_PTC_BIN, stale: false };
   }
   if (process.env.AGY_PTC_SKIP_LOCAL !== "1") {
     const localCandidates = [
@@ -89,28 +90,26 @@ function resolveExistingBinary(dataDir) {
     ];
     for (const candidate of localCandidates) {
       if (isExecutableFile(candidate)) {
-        return candidate;
+        return { path: candidate, stale: false };
       }
     }
   }
 
   const { version: manifestVer } = readManifestMeta();
   const dataBin = path.join(dataDir, "bin", binName);
-  const verStampPath = path.join(dataDir, "bin", ".version");
   if (isExecutableFile(dataBin)) {
     let stampedVer = "";
     try {
-      stampedVer = readFileSync(verStampPath, "utf8").trim();
+      stampedVer = readFileSync(path.join(dataDir, "bin", ".version"), "utf8").trim();
     } catch {}
-    if (!manifestVer || stampedVer === manifestVer) {
-      return dataBin;
-    }
+    return { path: dataBin, stale: Boolean(manifestVer) && stampedVer !== manifestVer };
   }
 
-  const pathBin = findOnPath(binName);
-  if (pathBin) return pathBin;
+  return { path: findOnPath(binName), stale: false };
+}
 
-  return "";
+function resolveExistingBinary(dataDir) {
+  return resolveBinary(dataDir).path;
 }
 
 function mapPlatformTarget() {
@@ -236,8 +235,8 @@ async function fetchBufferWithTimeout(url, timeoutMs = 60000) {
 }
 
 async function ensureBootstrappedBinary(dataDir) {
-  const existing = resolveExistingBinary(dataDir);
-  if (existing) return existing;
+  const existing = resolveBinary(dataDir);
+  if (existing.path && !existing.stale) return existing.path;
 
   const { version, repository } = readManifestMeta();
   if (!version) {
@@ -252,6 +251,7 @@ async function ensureBootstrappedBinary(dataDir) {
   const binDir = path.join(dataDir, "bin");
   const dstBin = path.join(binDir, binName);
   const verStampPath = path.join(binDir, ".version");
+  let tmpFile = "";
 
   try {
     mkdirSync(binDir, { recursive: true });
@@ -274,7 +274,7 @@ async function ensureBootstrappedBinary(dataDir) {
         ? extractBinaryFromZip(archiveBuf, binName)
         : extractBinaryFromTarGz(archiveBuf, binName);
 
-    const tmpFile = path.join(binDir, `.${binName}.tmp-${process.pid}-${Date.now()}`);
+    tmpFile = path.join(binDir, `.${binName}.tmp-${process.pid}-${Date.now()}`);
     writeFileSync(tmpFile, extracted, { mode: 0o755 });
     if (process.platform !== "win32") {
       chmodSync(tmpFile, 0o755);
@@ -293,6 +293,11 @@ async function ensureBootstrappedBinary(dataDir) {
     writeFileSync(verStampPath, `${version}\n`, "utf8");
     return dstBin;
   } catch (err) {
+    if (tmpFile) {
+      try {
+        unlinkSync(tmpFile);
+      } catch {}
+    }
     // Offline fallback: if an older bootstrapped binary already exists in PLUGIN_DATA/bin, keep running instead of breaking.
     if (isExecutableFile(dstBin) && !String(err?.message || "").includes("SHA-256 mismatch")) {
       process.stderr.write(`[agy-ptc] warning: update to v${version} skipped (${err.message}); using cached binary\n`);
@@ -411,6 +416,9 @@ function idKey(id) {
 }
 
 const REINIT_ID = "__agy_ptc_supervisor_reinit__";
+const CRASH_WINDOW_MS = 10000;
+const MAX_CRASHES = 5;
+const CRASH_LOOP_MSG = "PTC worker crashed repeatedly within 10s; run `agy-ptc doctor` to diagnose.";
 
 async function runDirect(args) {
   const dataDir = resolveDataDir(args);
@@ -465,6 +473,7 @@ function runSupervisedMCP(args) {
 
   let worker = null;
   let bootstrapping = null;
+  let updateStarted = false;
   const pendingFrames = [];
   const inFlight = new Map(); // idKey -> { id, method, useContentLength }
   const crashTimes = [];
@@ -533,6 +542,37 @@ function runSupervisedMCP(args) {
     inFlight.clear();
   }
 
+  // Answers every queued host frame with an error so the host never waits out its tool timeout.
+  function failPendingFrames(reason) {
+    while (pendingFrames.length > 0) {
+      const f = pendingFrames.shift();
+      if (f.parsed) {
+        recordInFlightFromPayload(f.parsed, f.useContentLength);
+      }
+    }
+    failInFlightRequests(reason);
+  }
+
+  // Prunes crash timestamps older than the window; true while the worker is crash-looping.
+  function crashLooping(now = Date.now()) {
+    while (crashTimes.length > 0 && now - crashTimes[0] > CRASH_WINDOW_MS) {
+      crashTimes.shift();
+    }
+    return crashTimes.length >= MAX_CRASHES;
+  }
+
+  // Downloads the plugin.json version once per session while a stale binary keeps serving;
+  // maybeHotReloadIdleWorker swaps to it on the next idle frame.
+  function refreshStaleBinary() {
+    if (updateStarted) return;
+    updateStarted = true;
+    ensureBootstrappedBinary(dataDir)
+      .then(() => maybeHotReloadIdleWorker())
+      .catch((err) => {
+        process.stderr.write(`[agy-ptc] background update failed (${err.message}); using cached binary\n`);
+      });
+  }
+
   function startWorker(needsReplay, explicitBinPath = "") {
     const binPath = explicitBinPath || resolveExistingBinary(dataDir) || binName;
     cleanupOldBinaries(binPath);
@@ -542,6 +582,8 @@ function runSupervisedMCP(args) {
       stdio: ["pipe", "pipe", "inherit"],
       windowsHide: true,
     });
+    // A write racing worker exit raises EPIPE (EOF on Windows); the 'exit' handler fails those requests.
+    proc.stdin.on("error", () => {});
 
     const w = {
       proc,
@@ -600,18 +642,19 @@ function runSupervisedMCP(args) {
         process.exit(0);
       }
 
-      const now = Date.now();
-      crashTimes.push(now);
-      while (crashTimes.length > 0 && now - crashTimes[0] > 10000) {
-        crashTimes.shift();
+      crashTimes.push(Date.now());
+      if (crashLooping()) {
+        failInFlightRequests(CRASH_LOOP_MSG);
+        if (savedInitParams === null) {
+          process.exit(code ?? 1);
+        }
+        failPendingFrames(CRASH_LOOP_MSG);
+        return;
       }
       failInFlightRequests(
         `PTC worker exited unexpectedly (code=${code ?? "signal"}) and was automatically restarted; please retry the call.`,
       );
-      if (crashTimes.length >= 5 && savedInitParams === null) {
-        process.exit(code ?? 1);
-      }
-      if (pendingFrames.length > 0 && crashTimes.length < 5) {
+      if (pendingFrames.length > 0) {
         startWorker(savedInitParams !== null);
         flushPendingToWorker();
       }
@@ -674,7 +717,7 @@ function runSupervisedMCP(args) {
     maybeHotReloadIdleWorker();
 
     if (!worker) {
-      const existingBin = resolveExistingBinary(dataDir);
+      const { path: existingBin, stale } = resolveBinary(dataDir);
       if (!existingBin) {
         pendingFrames.push({ raw, parsed, useContentLength: useCL });
         if (!bootstrapping) {
@@ -692,13 +735,7 @@ function runSupervisedMCP(args) {
             })
             .catch((err) => {
               bootstrapping = null;
-              while (pendingFrames.length > 0) {
-                const f = pendingFrames.shift();
-                if (f.parsed) {
-                  recordInFlightFromPayload(f.parsed, f.useContentLength);
-                }
-              }
-              failInFlightRequests(
+              failPendingFrames(
                 `AgyPTC binary bootstrap failed (${err.message}); verify network access or install manually from https://github.com/Aliothmoon/agy-ptc/releases`,
               );
             });
@@ -706,13 +743,19 @@ function runSupervisedMCP(args) {
         return;
       }
 
+      if (crashLooping()) {
+        if (parsed) {
+          recordInFlightFromPayload(parsed, useCL);
+        }
+        failInFlightRequests(CRASH_LOOP_MSG);
+        return;
+      }
+      if (stale) {
+        refreshStaleBinary();
+      }
       const replay =
         savedInitParams !== null &&
         !(parsed && !Array.isArray(parsed) && parsed.method === "initialize");
-      if (crashTimes.length >= 5) {
-        failInFlightRequests("PTC worker crashed repeatedly within 10s; run `agy-ptc doctor` to diagnose.");
-        return;
-      }
       startWorker(replay, existingBin);
     }
 

@@ -466,6 +466,39 @@ console.log(JSON.stringify({ count: entries.length, opsPerRun: stats.opsPerRun, 
 	}
 }
 
+func TestSidecarLogListShipsSummariesAndFindsFullEntry(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	serverMjs, err := filepath.Abs(filepath.Join("..", "..", "plugin", "sidecars", "ptc_panel", "server.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const full = { id: 'r1', title: 't', status: 'partial_op_error', failedOps: 1, durationMs: 5, hostOps: 2, responseBytes: 9,
+  code: 'x'.repeat(5000), resultPreview: 'y', traces: [{ capability: 'fs.read', status: 'error' }], errorMessage: 'fs.read: boom' };
+const sum = mod.summarizeEntry(full);
+const errCopy = { ...full, code: 'z'.repeat(9000) };
+console.log(JSON.stringify({
+  keys: Object.keys(sum).sort(),
+  pick: mod.findEntry([[errCopy], [full]], 'r1').code.length,
+  fallback: mod.findEntry([[], [full]], 'r1').code.length,
+  miss: mod.findEntry([[full]], 'nope'),
+}));
+`
+	out, err := exec.Command(nodeBin, "--input-type=module", "-e", script, serverMjs).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sidecar helper check failed: %v\n%s", err, out)
+	}
+	want := `{"keys":["durationMs","failedOps","hostOps","id","responseBytes","status","title"],"pick":9000,"fallback":5000,"miss":null}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("got %s\nwant %s", out, want)
+	}
+}
+
 func TestRunLogsJSONRespectsTailAndID(t *testing.T) {
 	dataDir := t.TempDir()
 	logsDir := filepath.Join(dataDir, "logs")
@@ -929,6 +962,252 @@ console.log(JSON.stringify({
 	if !res.CappedTrunc || res.CappedSize != len(bakLines)+len(curLines) || len(res.CappedIDs) < 2 || res.CappedIDs[len(res.CappedIDs)-1] != "c1" {
 		t.Fatalf("expected truncated backfill ending at c1, got %+v", res)
 	}
+}
+
+// lineChan streams newline-terminated stdout lines so tests can bound each read with a deadline.
+func lineChan(r io.Reader) <-chan string {
+	ch := make(chan string, 16)
+	go func() {
+		defer close(ch)
+		br := bufio.NewReader(r)
+		for {
+			line, err := br.ReadString('\n')
+			if line != "" {
+				ch <- line
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+func readLineWithin(t *testing.T, ch <-chan string, d time.Duration) string {
+	t.Helper()
+	select {
+	case line, ok := <-ch:
+		if !ok {
+			t.Fatal("supervisor stdout closed")
+		}
+		return line
+	case <-time.After(d):
+		t.Fatalf("no supervisor response within %s", d)
+	}
+	return ""
+}
+
+func TestLaunchMjsSupervisorAnswersRequestsWhileCrashLooping(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	tmp := t.TempDir()
+	crashSrc := filepath.Join(tmp, "crash.go")
+	if err := os.WriteFile(crashSrc, []byte("package main\n\nimport \"os\"\n\nfunc main() { os.Exit(3) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crashBin := filepath.Join(tmp, "crash")
+	if runtime.GOOS == "windows" {
+		crashBin += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", crashBin, crashSrc)
+	build.Dir = tmp
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build crash worker failed: %v\n%s", err, out)
+	}
+	launchScript, err := filepath.Abs(filepath.Join("..", "..", "plugin", "scripts", "launch.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(nodeBin, launchScript, "mcp", "--data-dir", filepath.Join(tmp, "data"))
+	cmd.Env = append(os.Environ(), "AGY_PTC_BIN="+crashBin)
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	lines := lineChan(stdout)
+	send := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(stdin, s+"\n"); err != nil {
+			t.Fatalf("write stdin: %v", err)
+		}
+	}
+
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
+	if got := readLineWithin(t, lines, 10*time.Second); !strings.Contains(got, `"id":1`) {
+		t.Fatalf("expected error response for id 1, got %s", got)
+	}
+	// id 2 is queued while the worker restarts and crashes until the loop limit; id 3 arrives during the loop.
+	// Both must be answered instead of hanging until the host's tool timeout.
+	for _, id := range []string{"2", "3"} {
+		send(`{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"exec","arguments":{"code":"return 1"}}}`)
+		got := readLineWithin(t, lines, 10*time.Second)
+		if !strings.Contains(got, `"id":`+id) || !strings.Contains(got, "crashed repeatedly") {
+			t.Fatalf("expected crash-loop error for id %s, got %s", id, got)
+		}
+	}
+}
+
+func TestLaunchMjsServesStaleBinaryAndUpdatesInBackground(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skipf("unsupported test arch %s", runtime.GOARCH)
+	}
+	tmp := t.TempDir()
+	binName := "agy-ptc"
+	if runtime.GOOS == "windows" {
+		binName = "agy-ptc.exe"
+	}
+	dataDir := filepath.Join(tmp, "data")
+	dataBinDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(dataBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataBin := filepath.Join(dataBinDir, binName)
+	if out, err := exec.Command("go", "build", "-o", dataBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	verPath := filepath.Join(dataBinDir, ".version")
+	if err := os.WriteFile(verPath, []byte("0.0.0-stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binBytes, err := os.ReadFile(dataBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveName, archiveBytes, validSha := buildMockReleaseArchive(t, binBytes, binName)
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	rawManifest, _ := os.ReadFile(filepath.Join("..", "..", "plugin", "plugin.json"))
+	_ = json.Unmarshal(rawManifest, &manifest)
+
+	release := make(chan struct{})
+	archiveHits := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/checksums.txt":
+			_, _ = io.WriteString(w, validSha+"  "+archiveName+"\n")
+		case "/" + archiveName:
+			archiveHits <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+		srv.Close()
+	}()
+
+	launchScript, err := filepath.Abs(filepath.Join("..", "..", "plugin", "scripts", "launch.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"AGY_PTC_BIN=",
+		"AGY_PTC_SKIP_LOCAL=1",
+		"AGY_PTC_SKIP_PATH=1",
+		"AGY_PTC_RELEASE_BASE_URL="+srv.URL,
+		"PLUGIN_DATA="+dataDir,
+	)
+
+	// 1. SessionStart hook runs the stale binary instead of emitting an empty `{}`, without downloading.
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/ws\n"), 0o644)
+	wsJSON, _ := json.Marshal(ws)
+	hook := exec.Command(nodeBin, launchScript, "hook", "session-start")
+	hook.Env = append(env, "AGY_PTC_DRY_RUN_HOOK=1")
+	hook.Stdin = strings.NewReader(`{"cwd":` + string(wsJSON) + `}`)
+	hookOut, err := hook.Output()
+	if err != nil || !strings.Contains(string(hookOut), "workspace snapshot") {
+		t.Fatalf("expected snapshot from stale binary, got err=%v out=%s", err, hookOut)
+	}
+	if len(archiveHits) != 0 {
+		t.Fatal("hook must not download the release archive")
+	}
+
+	// 2. MCP is served by the stale binary while the background download is still blocked.
+	cmd := exec.Command(nodeBin, launchScript, "mcp", "--data-dir", dataDir)
+	cmd.Env = env
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		for i := 0; i < 40; i++ {
+			if err := os.RemoveAll(dataBinDir); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	lines := lineChan(stdout)
+	send := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(stdin, s+"\n"); err != nil {
+			t.Fatalf("write stdin: %v", err)
+		}
+	}
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
+	if got := readLineWithin(t, lines, 10*time.Second); !strings.Contains(got, `"protocolVersion"`) {
+		t.Fatalf("expected initialize served by stale binary, got %s", got)
+	}
+	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	execCall := func(id string) {
+		t.Helper()
+		send(`{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"exec","arguments":{"cwd":` + string(wsJSON) + `,"code":"return 40 + 2;"}}}`)
+		if got := readLineWithin(t, lines, 15*time.Second); !strings.Contains(got, "42") {
+			t.Fatalf("expected exec result 42 for id %s, got %s", id, got)
+		}
+	}
+	execCall("2")
+	select {
+	case <-archiveHits:
+	case <-time.After(10 * time.Second):
+		t.Fatal("expected a background download of the plugin.json version")
+	}
+
+	// 3. Once the download lands, the version stamp is updated and the next call still succeeds (hot reload).
+	close(release)
+	released = true
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		raw, _ := os.ReadFile(verPath)
+		if strings.TrimSpace(string(raw)) == manifest.Version {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected .version to become %q, got %q", manifest.Version, raw)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	execCall("3")
 }
 
 func TestLaunchScriptSkipsDirectoryCollision(t *testing.T) {

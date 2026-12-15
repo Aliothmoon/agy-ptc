@@ -246,6 +246,39 @@ function loadMergedEntries(primaryDataDir, errorsOnly = false) {
   return loadMergedEntriesWithMeta(primaryDataDir, errorsOnly).entries;
 }
 
+// The 2.5s list poll ships only header fields (~0.2 KB/entry instead of code/traces/result, ~8 KB/entry);
+// the UI fetches one full entry via `/api/logs?id=` when a row is expanded.
+const LIST_FIELDS = ['id', 'title', 'status', 'failedOps', 'durationMs', 'hostOps', 'responseBytes'];
+
+export function summarizeEntry(e) {
+  const out = {};
+  for (const k of LIST_FIELDS) {
+    if (e[k] !== undefined) out[k] = e[k];
+  }
+  return out;
+}
+
+// Newest match wins; pass errors.jsonl first since it keeps larger code/result bodies than executions.jsonl.
+export function findEntry(lists, id) {
+  for (const list of lists) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.id === id) return list[i];
+    }
+  }
+  return null;
+}
+
+// Single-dir windows are cached by identity (readJsonlWindow), so stats are recomputed only when a log changes.
+const statsCache = new WeakMap();
+function cachedStats(entries) {
+  let s = statsCache.get(entries);
+  if (!s) {
+    s = computeStats(entries);
+    statsCache.set(entries, s);
+  }
+  return s;
+}
+
 export function computeStats(entries) {
   const stats = {
     totalRuns: entries.length,
@@ -505,7 +538,7 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       updatedAt: '',
     });
     const { entries: execEntries, logWindow } = loadMergedEntriesWithMeta(dataDir, false);
-    const stats = computeStats(execEntries);
+    const stats = cachedStats(execEntries);
     const policy = readPolicy(dataDir);
     return {
       liveStatus,
@@ -523,6 +556,10 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
 
   app.api('/api/logs', (_data, req) => {
     const url = new URL(req?.url || '/api/logs', 'http://localhost');
+    const id = url.searchParams.get('id');
+    if (id) {
+      return { entry: findEntry([loadMergedEntries(dataDir, true), loadMergedEntries(dataDir, false)], id) };
+    }
     const errorsOnly = url.searchParams.get('errorsOnly') === '1';
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
     const q = (url.searchParams.get('q') || '').trim().toLowerCase();
@@ -535,10 +572,9 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
         return hay.includes(q);
       });
     }
-    const recent = entries.slice(-limit).reverse();
     return {
       total: entries.length,
-      entries: recent,
+      entries: entries.slice(-limit).reverse().map(summarizeEntry),
     };
   }, 'GET');
 

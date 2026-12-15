@@ -63,7 +63,7 @@ return check.ok ? { ok: true, summary: check.summary } : { ok: false, failures: 
 
 - **If a check fails, keep the edits**: they are already on disk, so next turn send only the hunks that fix `check.failures` — never resend the whole payload. A failed check is often the command's fault (timeout, missing env), not the edit's.
 - **Large payloads**: `edit.apply({ edits, bestEffort: true })` writes the files whose hunks all match and returns the rest in `failures: [{ path, error }]` — resend only those files.
-- **`tx` (opt-in, all-or-nothing)**: use `const t = await tx.begin()` -> `t.edit([...])` / `t.write` / `t.rm` / `t.rename` -> `t.verify([...])` -> `t.commit()` or `t.rollback()` only when a failed check must leave the tree untouched (e.g. a throwaway experiment). Rollback discards every edit, so a retry resends them all; an uncommitted `tx` also auto-rolls back when the script throws, times out, or ends.
+- **`tx` (opt-in, all-or-nothing)**: use `const t = await tx.begin()` -> `t.edit([{ path, hunks }])` / `t.replaceSymbol(path, "Fn", P.newFn)` / `t.write(path, content)` / `t.rm(path)` / `t.rename(from, to)` (inspect with `await t.diff()` / `await t.status()`) -> `t.verify([...])` -> `t.commit()` or `t.rollback()` only when a failed check must leave the tree untouched (e.g. a throwaway experiment). Rollback discards every edit, so a retry resends them all; an uncommitted `tx` also auto-rolls back when the script throws, times out, or ends.
 
 ## 3. Bridging External MCP Servers (`tools.*` & `mcp.*`)
 
@@ -92,3 +92,11 @@ if (hits.length > 0) {
 const prev = state.get("__last_result") as Array<{ file: string; line: number }>;
 return prev.slice(0, 25);
 ```
+
+## 5. Less-Common `fs` / `git` Options
+
+- `fs.write(path, content, { eol?: "lf" | "crlf" })`: default keeps the file's existing style; new `.bat`/`.cmd` files get CRLF.
+- `fs.bytes(path, { offset?, length? })`: negative `offset` counts from the end; `<= 2 MB` per call.
+- `fs.hash(path, algo?)`: streams files of any size; `sha256` default, also `sha512` / `sha1` / `md5`.
+- `fs.list(path, { detail: true })` -> `[{ name, isDir, size }]`; `fs.tree(path, depth?)` depth is clamped to `1..5`.
+- `git.query(...)` accepts read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.

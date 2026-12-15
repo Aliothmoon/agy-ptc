@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 )
@@ -26,7 +25,7 @@ type SessionReport struct {
 
 // AnalyzeLocal scans recent Antigravity CLI transcripts and prints an aggregate efficiency table.
 func AnalyzeLocal(recent int) (string, error) {
-	home := userHome()
+	home, _ := os.UserHomeDir()
 	if home == "" {
 		return "", fmt.Errorf("cannot locate user home directory")
 	}
@@ -154,16 +153,4 @@ func AnalyzeFile(path string) (SessionReport, error) {
 		return SessionReport{}, fmt.Errorf("reading %s: %w", path, err)
 	}
 	return rep, nil
-}
-
-func userHome() string {
-	if runtime.GOOS == "windows" {
-		if up := os.Getenv("USERPROFILE"); up != "" {
-			return up
-		}
-	}
-	if h, err := os.UserHomeDir(); err == nil {
-		return h
-	}
-	return os.Getenv("HOME")
 }

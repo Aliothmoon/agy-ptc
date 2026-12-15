@@ -413,28 +413,43 @@ func detectGitSummary(ws string) string {
 	defer cancel()
 
 	var (
-		statusOut []byte
-		statusErr error
-		logOut    []byte
-		wg        sync.WaitGroup
+		statusOut, branchOut, logOut []byte
+		statusErr                    error
+		wg                           sync.WaitGroup
 	)
-	wg.Add(2)
-	go func() {
+	git := func(out *[]byte, errp *error, args ...string) {
 		defer wg.Done()
-		statusCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "--no-pager", "status", "--porcelain=v1", "-b")
-		statusCmd.Dir = ws
-		statusOut, statusErr = statusCmd.Output()
-	}()
-	go func() {
-		defer wg.Done()
-		logCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "--no-pager", "log", "-n", "3", "--oneline")
-		logCmd.Dir = ws
-		logOut, _ = logCmd.Output()
-	}()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "--no-pager"}, args...)...)
+		cmd.Dir = ws
+		o, err := cmd.Output()
+		*out = o
+		if errp != nil {
+			*errp = err
+		}
+	}
+	wg.Add(3)
+	// Dirty submodules are skipped: probing each one spawns another git and blows the budget on large repos.
+	go git(&statusOut, &statusErr, "status", "--porcelain=v1", "-b", "--ignore-submodules=dirty")
+	go git(&branchOut, nil, "branch", "--show-current")
+	go git(&logOut, nil, "log", "-n", "3", "--oneline")
 	wg.Wait()
 
+	return formatGitSummary(statusOut, statusErr, branchOut, logOut)
+}
+
+// formatGitSummary renders the Git section; when `git status` failed (typically the 750ms budget on a large
+// worktree) but `git log` worked, it keeps branch + recent commits instead of dropping the section.
+func formatGitSummary(statusOut []byte, statusErr error, branchOut, logOut []byte) string {
+	commits := strings.ReplaceAll(strings.TrimSpace(string(logOut)), "\n", " ; ")
 	if statusErr != nil {
-		return ""
+		if commits == "" {
+			return ""
+		}
+		branch := strings.TrimSpace(string(branchOut))
+		if branch == "" {
+			branch = "HEAD"
+		}
+		return fmt.Sprintf("Git: %s | status unavailable | recent: %s", branch, commits)
 	}
 	lines := strings.Split(strings.TrimSpace(string(statusOut)), "\n")
 	branch := "HEAD"
@@ -450,8 +465,6 @@ func detectGitSummary(ws string) string {
 			}
 		}
 	}
-
-	commits := strings.ReplaceAll(strings.TrimSpace(string(logOut)), "\n", " ; ")
 
 	dirtySummary := "clean"
 	if dirtyCount > 0 {

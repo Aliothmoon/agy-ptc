@@ -315,13 +315,7 @@ func runLogs(args []string, forceErrors bool) {
 		return
 	}
 	if *full && *runID == "" {
-		start := 0
-		if *tail > 0 && len(entries) > *tail {
-			start = len(entries) - *tail
-		} else if *tail == 0 {
-			start = len(entries)
-		}
-		for _, e := range entries[start:] {
+		for _, e := range audit.FilterEntries(entries, *tail, "") {
 			fmt.Print(audit.FormatFullStreamCard(e))
 		}
 		return
@@ -375,18 +369,22 @@ func streamLogsLive(explicitDataDir string, errorsOnly bool, initialTail int) {
 		fileName = "errors.jsonl"
 	}
 
-	entries, files, _ := audit.LoadEntries(explicitDataDir, errorsOnly)
-	start := computeLiveTailStart(len(entries), initialTail)
-	fmt.Printf("Watching AgyPTC live MCP calls (Ctrl+C to stop)...\n")
-	for _, e := range entries[start:] {
-		fmt.Print(audit.FormatFullStreamCard(e))
-	}
-
-	// Record current byte offsets so subsequent ticks read only newly appended bytes (O(delta)).
-	offsets := make(map[string]int64, len(files))
-	for _, p := range files {
+	// Record byte offsets BEFORE loading the initial tail so entries appended in between are never skipped;
+	// `shown` drops the duplicates that overlap the initial tail.
+	offsets := map[string]int64{}
+	for _, dir := range audit.DiscoverLogDirs(explicitDataDir) {
+		p := filepath.Join(dir, fileName)
 		if fi, err := os.Stat(p); err == nil {
 			offsets[p] = fi.Size()
+		}
+	}
+	shown := map[string]bool{}
+	fmt.Printf("Watching AgyPTC live MCP calls (Ctrl+C to stop)...\n")
+	if initialTail > 0 {
+		entries, _, _ := audit.LoadRecentEntries(explicitDataDir, errorsOnly, initialTail)
+		for _, e := range entries[computeLiveTailStart(len(entries), initialTail):] {
+			shown[e.ID] = true
+			fmt.Print(audit.FormatFullStreamCard(e))
 		}
 	}
 
@@ -413,6 +411,10 @@ func streamLogsLive(explicitDataDir string, errorsOnly bool, initialTail int) {
 				newEntries, nextOff := readJSONLDelta(p, off)
 				offsets[p] = nextOff
 				for _, e := range newEntries {
+					if shown[e.ID] {
+						delete(shown, e.ID)
+						continue
+					}
 					fmt.Print(audit.FormatFullStreamCard(e))
 				}
 			}
@@ -493,7 +495,9 @@ func runInstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	exePath, _ = filepath.EvalSymlinks(exePath)
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
 
 	srcDir := *srcPluginDir
 	if srcDir == "" {
@@ -681,7 +685,14 @@ func smokeTestMCP(exePath, sampleCwd string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, exePath, "mcp")
+	// Isolated data dir keeps the smoke run out of the user's executions.jsonl, stats, and status line.
+	dataDir, err := os.MkdirTemp("", "agy-ptc-doctor-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dataDir)
+
+	cmd := exec.CommandContext(ctx, exePath, "mcp", "--data-dir", dataDir)
 	var stdout, stderr bytes.Buffer
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -973,6 +984,7 @@ func writeExecutableSafe(dstPath string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	removeStaleOldBinaries(dstPath)
 	tmp, err := os.CreateTemp(dir, ".agy-ptc-bin-*")
 	if err != nil {
 		return err
@@ -1019,14 +1031,25 @@ func writeExecutableSafe(dstPath string, data []byte) error {
 	return nil
 }
 
+// removeStaleOldBinaries best-effort deletes `<bin>*.old` leftovers from earlier locked-executable swaps
+// (this function's `<bin>.<nanos>.old` and launch.mjs's `<bin>.<pid>.old`); ones still running stay locked.
+func removeStaleOldBinaries(dstPath string) {
+	dir, base := filepath.Dir(dstPath), filepath.Base(dstPath)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range ents {
+		name := ent.Name()
+		if !ent.IsDir() && strings.HasPrefix(name, base+".") && strings.HasSuffix(name, ".old") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 // dataDirCandidates lists every location agy-ptc may keep logs/state; the last is the fallback cache.
 func dataDirCandidates(home string) []string {
-	return []string{
-		filepath.Join(home, ".gemini", "antigravity-cli", "plugin_data", pluginName),
-		filepath.Join(home, ".gemini", "antigravity", "plugin_data", pluginName),
-		filepath.Join(home, ".gemini", "config", "plugin_data", pluginName),
-		filepath.Join(home, ".gemini", "cache", pluginName),
-	}
+	return audit.PluginDataDirs(home)
 }
 
 func defaultCacheDataDir() string {
@@ -1048,14 +1071,8 @@ func defaultCacheDataDir() string {
 	return fallback
 }
 
+// userHomeDir wraps os.UserHomeDir (USERPROFILE on Windows, $HOME elsewhere), "" when unset.
 func userHomeDir() string {
-	if runtime.GOOS == "windows" {
-		if up := os.Getenv("USERPROFILE"); up != "" {
-			return up
-		}
-	}
-	if h, err := os.UserHomeDir(); err == nil {
-		return h
-	}
-	return os.Getenv("HOME")
+	h, _ := os.UserHomeDir()
+	return h
 }

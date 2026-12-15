@@ -82,3 +82,24 @@ func TestCopyDirCleanRemovesStaleFilesAndKeepsBinary(t *testing.T) {
 		t.Fatalf("expected new rules file to exist, err=%v", err)
 	}
 }
+
+func TestWriteExecutableSafeRemovesStaleOldBinaries(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "agy-ptc.exe")
+	for _, name := range []string{"agy-ptc.exe.1700000000000000000.old", "agy-ptc.exe.4242.old", "other.exe.old"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("stale"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeExecutableSafe(dst, []byte("new")); err != nil {
+		t.Fatalf("writeExecutableSafe failed: %v", err)
+	}
+	for _, name := range []string{"agy-ptc.exe.1700000000000000000.old", "agy-ptc.exe.4242.old"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover %s to be removed, stat err=%v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "other.exe.old")); err != nil {
+		t.Fatalf("unrelated .old file must be kept: %v", err)
+	}
+}

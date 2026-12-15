@@ -465,6 +465,8 @@ export function buildUiHtml() {
       tab: 'logs',
       errorsOnly: false,
       expanded: new Set(),
+      details: new Map(), // id -> full entry, fetched on expand (entries are immutable once logged)
+      logsHtml: '',
       policyLoaded: false,
       lastOverview: null,
     };
@@ -627,17 +629,31 @@ export function buildUiHtml() {
       } catch {}
     }
 
+    // Writes only when the markup changed, so polling never resets scroll or text selection in expanded rows.
+    function setLogsHtml(html) {
+      if (html === state.logsHtml) return;
+      state.logsHtml = html;
+      document.getElementById('logs-list').innerHTML = html;
+    }
+
+    async function loadDetail(id) {
+      try {
+        const res = await api('/api/logs?id=' + encodeURIComponent(id));
+        if (res.entry) state.details.set(id, res.entry);
+      } catch {}
+    }
+
     async function refreshLogs() {
       const q = encodeURIComponent(document.getElementById('log-search').value || '');
       const res = await api('/api/logs?errorsOnly=' + (state.errorsOnly ? '1' : '0') + '&limit=50&q=' + q);
-      const list = document.getElementById('logs-list');
       const entries = res.entries || [];
       if (!entries.length) {
-        list.innerHTML = '<div class="empty">' + esc(t('noLogs')) + '</div>';
+        setLogsHtml('<div class="empty">' + esc(t('noLogs')) + '</div>');
         return;
       }
-      list.innerHTML = entries.map(e => {
-        const open = state.expanded.has(e.id);
+      setLogsHtml(entries.map(head => {
+        const open = state.expanded.has(head.id);
+        const e = (open && state.details.get(head.id)) || head;
         const bc = badgeClass(e.status, e.failedOps);
         const tracesText = Array.isArray(e.traces) && e.traces.length
           ? e.traces.map(tr => {
@@ -657,7 +673,8 @@ export function buildUiHtml() {
             '</div>' +
             '<div class="log-meta">' + (e.durationMs || 0) + 'ms · ' + (e.hostOps || 0) + ' ops · ' + (e.responseBytes || 0) + 'B</div>' +
           '</div>' +
-          (open ? (
+          (open && e === head ? '<div class="log-body"><div class="muted">' + esc(t('loading')) + '</div></div>' : '') +
+          (open && e !== head ? (
             '<div class="log-body">' +
               '<div class="muted">ID: ' + esc(e.id) + ' · ' + esc(t('workspaceLabel')) + esc(e.cwd || '-') + (e.autoSpilled ? esc(t('spilledTag')) : '') + '</div>' +
               (e.errorMessage ? '<div class="sec-label" style="color:var(' + (e.status === 'partial_op_error' ? '--ptc-amber' : '--ptc-red') + ');">' + (e.status === 'partial_op_error' ? 'Caught Error' : 'Error') + ' (' + esc(e.errorCategory || '') + ')</div><pre>' + esc(e.errorMessage) + '</pre>' : '') +
@@ -667,17 +684,24 @@ export function buildUiHtml() {
             '</div>'
           ) : '') +
         '</div>';
-      }).join('');
-
-      list.querySelectorAll('.log-head').forEach(el => {
-        el.addEventListener('click', () => {
-          const id = el.dataset.id;
-          if (state.expanded.has(id)) state.expanded.delete(id);
-          else state.expanded.add(id);
-          refreshLogs();
-        });
-      });
+      }).join(''));
     }
+
+    document.getElementById('logs-list').addEventListener('click', async ev => {
+      const head = ev.target.closest('.log-head');
+      if (!head) return;
+      const id = head.dataset.id;
+      if (state.expanded.has(id)) {
+        state.expanded.delete(id);
+      } else {
+        state.expanded.add(id);
+        if (!state.details.has(id)) {
+          refreshLogs();
+          await loadDetail(id);
+        }
+      }
+      refreshLogs();
+    });
 
     async function loadPolicy() {
       const p = await api('/api/policy');
@@ -713,6 +737,7 @@ export function buildUiHtml() {
     document.getElementById('btn-clear-logs').addEventListener('click', async () => {
       await api('/api/logs/clear', 'POST', {});
       state.expanded.clear();
+      state.details.clear();
       refreshAll();
     });
 
@@ -742,7 +767,9 @@ export function buildUiHtml() {
     applyStaticI18n();
     document.getElementById('live-text').textContent = t('loading');
     refreshAll();
-    setInterval(refreshAll, 2500);
+    // Poll only while the pane is visible; catch up immediately when it is shown again.
+    setInterval(() => { if (!document.hidden) refreshAll(); }, 2500);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
   </script>
 </body>
 </html>`;
