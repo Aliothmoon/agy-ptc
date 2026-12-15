@@ -660,7 +660,7 @@ export function buildUiHtml() {
           (open ? (
             '<div class="log-body">' +
               '<div class="muted">ID: ' + esc(e.id) + ' · ' + esc(t('workspaceLabel')) + esc(e.cwd || '-') + (e.autoSpilled ? esc(t('spilledTag')) : '') + '</div>' +
-              (e.errorMessage ? '<div class="sec-label" style="color:var(--ptc-red);">Error (' + esc(e.errorCategory || '') + ')</div><pre>' + esc(e.errorMessage) + '</pre>' : '') +
+              (e.errorMessage ? '<div class="sec-label" style="color:var(' + (e.status === 'partial_op_error' ? '--ptc-amber' : '--ptc-red') + ');">' + (e.status === 'partial_op_error' ? 'Caught Error' : 'Error') + ' (' + esc(e.errorCategory || '') + ')</div><pre>' + esc(e.errorMessage) + '</pre>' : '') +
               (e.code ? '<div class="sec-label">' + esc(t('codeLabel')) + '</div><pre>' + esc(e.code) + '</pre>' : '') +
               (tracesText ? '<div class="sec-label">' + esc(t('tracesLabel')) + '</div><pre>' + esc(tracesText) + '</pre>' : '') +
               (e.resultPreview ? '<div class="sec-label">' + esc(t('resultLabel')) + '</div><pre>' + esc(e.resultPreview) + '</pre>' : '') +
