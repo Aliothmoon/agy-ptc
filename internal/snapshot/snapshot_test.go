@@ -156,3 +156,96 @@ func TestDetectProjectSummaryPolyglotManifests(t *testing.T) {
 		}
 	}
 }
+
+func TestLayoutSkipsModernCachesDeprioritizesDotfilesAndUsesRemainingBudget(t *testing.T) {
+	ws := t.TempDir()
+	// Polyrepo-style root (no root manifest, no root .git) with 9 sub-repos (>580B total) and dotfile/cache noise.
+	repos := []string{
+		"alpha-service", "beta-service", "gamma-service",
+		"delta-service", "epsilon-service", "zeta-service",
+		"eta-service", "theta-service", "iota-service",
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".devbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range repos {
+		base := filepath.Join(ws, r)
+		for _, sub := range []string{".github", ".hoplite", ".hypothesis", ".pytest_cache", ".ruff_cache", ".wrangler", "src", "tests"} {
+			if err := os.MkdirAll(filepath.Join(base, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{".gitattributes", ".gitignore", "AGENTS.md", "README.md", "main.py"} {
+			if err := os.WriteFile(filepath.Join(base, f), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	snap := BuildWorkspaceSnapshot(ws, 1500)
+	// Modern cache dirs must never appear in layout.
+	for _, cacheDir := range []string{".pytest_cache", ".ruff_cache", ".hypothesis", ".wrangler"} {
+		if strings.Contains(snap, cacheDir) {
+			t.Fatalf("expected cache dir %q to be filtered from snapshot, got:\n%s", cacheDir, snap)
+		}
+	}
+	// Real dirs/files inside sub-repos must appear ahead of dotfiles/dotdirs.
+	if !strings.Contains(snap, "alpha-service/ [src/, tests/, AGENTS.md, README.md, main.py") {
+		t.Fatalf("expected non-hidden dirs/files prioritized over dotfiles inside alpha-service/, got:\n%s", snap)
+	}
+	// Top-level non-hidden repos must appear before hidden .devbox/ and all 9 repos (>580B) must fit when Project/Git are empty.
+	if strings.Index(snap, "alpha-service/") > strings.Index(snap, ".devbox/") {
+		t.Fatalf("expected alpha-service/ before .devbox/, got:\n%s", snap)
+	}
+	if !strings.Contains(snap, "iota-service/") {
+		t.Fatalf("expected all 9 sub-repos including iota-service/ to fit in remaining 1500B budget, got:\n%s", snap)
+	}
+	if len(snap) > 1500 {
+		t.Fatalf("expected snapshot <= 1500 bytes, got %d", len(snap))
+	}
+}
+
+func TestBuildWorkspaceSnapshotLayoutBudgetEdgeCases(t *testing.T) {
+	// Create a workspace with non-empty Project + long path + large Layout.
+	ws := filepath.Join(t.TempDir(), strings.Repeat("nested-workspace-segment-", 4)+"root")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/"+strings.Repeat("longmod/", 10)+"app\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16; i++ {
+		dir := filepath.Join(ws, "service-"+string(rune('a'+i))+"-component")
+		if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"AGENTS.md", "README.md", "handler.go", "router.go", "store.go"} {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("package x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// (a) Small maxBytes must still include Layout via FitSectionsToByteBudget water-filling.
+	small := BuildWorkspaceSnapshot(ws, 300)
+	if len(small) > 300 {
+		t.Fatalf("expected small snapshot <= 300 bytes, got %d:\n%s", len(small), small)
+	}
+	if !strings.Contains(small, "Layout:") {
+		t.Fatalf("expected Layout section to be retained for small maxBytes=300, got:\n%s", small)
+	}
+
+	// (b) Default 1500B budget with long path + Project + large Layout must truncate Layout at most once.
+	full := BuildWorkspaceSnapshot(ws, 1500)
+	if len(full) > 1500 {
+		t.Fatalf("expected full snapshot <= 1500 bytes, got %d", len(full))
+	}
+	if idx := strings.Index(full, "Layout:"); idx >= 0 {
+		layoutPart := full[idx:]
+		if c := strings.Count(layoutPart, "[truncated:"); c > 1 {
+			t.Fatalf("expected at most 1 truncation notice in Layout, got %d:\n%s", c, layoutPart)
+		}
+	} else {
+		t.Fatalf("expected Layout section in full snapshot, got:\n%s", full)
+	}
+}
