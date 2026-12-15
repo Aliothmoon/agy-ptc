@@ -30,7 +30,21 @@ var noisyDirs = map[string]bool{
 	"target":            true,
 	".next":             true,
 	".nuxt":             true,
+	".astro":            true,
+	".vite":             true,
+	".turbo":            true,
+	".svelte-kit":       true,
+	".parcel-cache":     true,
+	".wrangler":         true,
+	".cache":            true,
 	"__pycache__":       true,
+	".pytest_cache":     true,
+	".ruff_cache":       true,
+	".mypy_cache":       true,
+	".hypothesis":       true,
+	".tox":              true,
+	".nox":              true,
+	".gradle":           true,
 	".venv":             true,
 	"venv":              true,
 	"coverage":          true,
@@ -50,6 +64,16 @@ var priorityDirNames = map[string]int{
 	"scripts":  8,
 	"test":     9,
 	"tests":    10,
+}
+
+var priorityFileNames = map[string]int{
+	"AGENTS.md":      1,
+	"CLAUDE.md":      2,
+	"README.md":      3,
+	"go.mod":         4,
+	"package.json":   5,
+	"pyproject.toml": 6,
+	"Cargo.toml":     7,
 }
 
 type sessionStartInput struct {
@@ -130,7 +154,7 @@ func BuildWorkspaceSnapshot(workspaceDir string, maxBytes int) string {
 		sections = append(sections, output.TruncateWithByteNotice(gitInfo, 480))
 	}
 	if layout := buildPrioritizedLayout(workspaceDir); layout != "" {
-		sections = append(sections, output.TruncateWithByteNotice("Layout:\n"+layout, 580))
+		sections = append(sections, "Layout:\n"+layout)
 	}
 
 	return output.FitSectionsToByteBudget(sections, maxBytes, "\n")
@@ -439,26 +463,39 @@ func detectGitSummary(ws string) string {
 	return fmt.Sprintf("Git: %s | %s", branch, dirtySummary)
 }
 
-func buildPrioritizedLayout(ws string) string {
-	entries, err := os.ReadDir(ws)
-	if err != nil {
-		return ""
-	}
+func sortLayoutEntries(entries []os.DirEntry) {
 	sort.Slice(entries, func(i, j int) bool {
+		ni, nj := entries[i].Name(), entries[j].Name()
+		hi, hj := strings.HasPrefix(ni, "."), strings.HasPrefix(nj, ".")
+		if hi != hj {
+			return !hi
+		}
 		di, dj := entries[i].IsDir(), entries[j].IsDir()
 		if di != dj {
 			return di
 		}
-		pi, okI := priorityDirNames[entries[i].Name()]
-		pj, okJ := priorityDirNames[entries[j].Name()]
+		prio := priorityFileNames
+		if di {
+			prio = priorityDirNames
+		}
+		pi, okI := prio[ni]
+		pj, okJ := prio[nj]
 		if okI != okJ {
 			return okI
 		}
 		if okI && okJ && pi != pj {
 			return pi < pj
 		}
-		return entries[i].Name() < entries[j].Name()
+		return ni < nj
 	})
+}
+
+func buildPrioritizedLayout(ws string) string {
+	entries, err := os.ReadDir(ws)
+	if err != nil {
+		return ""
+	}
+	sortLayoutEntries(entries)
 
 	var items []string
 	for _, e := range entries {
@@ -468,6 +505,7 @@ func buildPrioritizedLayout(ws string) string {
 		}
 		if e.IsDir() {
 			subEntries, _ := os.ReadDir(filepath.Join(ws, name))
+			sortLayoutEntries(subEntries)
 			var kids []string
 			for _, se := range subEntries {
 				if noisyDirs[se.Name()] {
