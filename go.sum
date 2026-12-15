@@ -1,7 +1,7 @@
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
-github.com/aliothmoon/mcplex v0.9.5 h1:esC4RNGbdYmYMK8ILFMRuErZhoaWziyXOJ5V5QbPQvw=
-github.com/aliothmoon/mcplex v0.9.5/go.mod h1:ZKpEPfKkgPVHb5JR1MyuFYFUj6tTwdaWfDaCKWi5LAk=
+github.com/aliothmoon/mcplex v0.9.6 h1:GMRP7UfdJdjwg8QFdAJvjGEhgR2wbVZRjR1yi4nYudw=
+github.com/aliothmoon/mcplex v0.9.6/go.mod h1:ZKpEPfKkgPVHb5JR1MyuFYFUj6tTwdaWfDaCKWi5LAk=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1 h1:HwpRHbFMcZLEVr42D4p7XBqjyuxQH5SMiErDT4WkJ2k=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1/go.mod h1:uYgXzlJ7ZpABp8OJ+exZzJJhRNQ2ASbcXHWsFqH8hp8=
 github.com/charmbracelet/bubbletea v1.3.10 h1:otUDHWMMzQSB0Pkc87rm691KZ3SWa4KUlvF9nRvCICw=

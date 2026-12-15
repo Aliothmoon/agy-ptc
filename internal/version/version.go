@@ -3,4 +3,4 @@
 package version
 
 // Version is the semantic version without the leading "v".
-const Version = "0.9.6"
+const Version = "0.9.7"
