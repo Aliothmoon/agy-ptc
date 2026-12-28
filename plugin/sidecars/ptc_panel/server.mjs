@@ -1,7 +1,20 @@
 import { execFile } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildUiHtml } from './ui.mjs';
 
@@ -26,6 +39,30 @@ function installEpipeGuard(proc = process) {
   proc.on('unhandledRejection', fatal);
 }
 
+function isExecutableFile(p) {
+  try {
+    if (!statSync(p).isFile()) return false;
+    if (process.platform !== 'win32') {
+      accessSync(p, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(exeName) {
+  if (process.env.AGY_PTC_SKIP_PATH === '1') return '';
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  for (const rawDir of pathEnv.split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"|"$/g, '');
+    if (!dir) continue;
+    const cand = join(dir, exeName);
+    if (isExecutableFile(cand)) return cand;
+  }
+  return '';
+}
+
 function resolvePluginRoot() {
   const envRoot = (process.env.PLUGIN_ROOT || '').trim();
   if (envRoot) return envRoot;
@@ -43,6 +80,9 @@ function resolveDataDir() {
   ];
   for (const dir of candidates) {
     if (existsSync(join(dir, 'logs'))) return dir;
+  }
+  for (const dir of candidates) {
+    if (isExecutableFile(join(dir, 'bin', BIN_NAME))) return dir;
   }
   for (const dir of candidates) {
     if (existsSync(dir)) return dir;
@@ -78,15 +118,40 @@ export function discoverLogDirs(primaryDataDir) {
   return out;
 }
 
-function resolveBinary(pluginRoot) {
-  if (process.env.AGY_PTC_BIN && existsSync(process.env.AGY_PTC_BIN)) {
-    return process.env.AGY_PTC_BIN;
+function resolveBinary(pluginRoot, dataDir = resolveDataDir()) {
+  const envBin = (process.env.AGY_PTC_BIN || '').trim();
+  if (envBin && isExecutableFile(envBin)) {
+    return envBin;
   }
-  const localBin = join(pluginRoot, 'scripts', BIN_NAME);
-  if (existsSync(localBin)) return localBin;
-  const dataBin = join(resolveDataDir(), 'bin', BIN_NAME);
-  if (existsSync(dataBin)) return dataBin;
+  if (process.env.AGY_PTC_SKIP_LOCAL !== '1') {
+    const localBin = join(pluginRoot, 'scripts', BIN_NAME);
+    if (isExecutableFile(localBin)) return localBin;
+  }
+  const dataBin = join(dataDir, 'bin', BIN_NAME);
+  if (isExecutableFile(dataBin)) return dataBin;
+  const onPath = findOnPath(BIN_NAME);
+  if (onPath) return onPath;
   return BIN_NAME;
+}
+
+export function getPluginRoot() {
+  return resolvePluginRoot();
+}
+
+export function getDataDir() {
+  return resolveDataDir();
+}
+
+export function getBinPath(pluginRoot = getPluginRoot(), dataDir = getDataDir()) {
+  return resolveBinary(pluginRoot, dataDir);
+}
+
+function hasResolvedBinary(binPath) {
+  if (!binPath || binPath === BIN_NAME) {
+    const envBin = (process.env.AGY_PTC_BIN || '').trim();
+    return Boolean(envBin && envBin === binPath && isExecutableFile(binPath));
+  }
+  return isExecutableFile(binPath);
 }
 
 function readJsonSafe(filePath, fallback = null) {
@@ -485,7 +550,19 @@ function writePolicy(dataDir, payload) {
   if (typeof payload?.agyPtcTrustWorkspaceMcp === 'boolean') {
     next.agyPtcTrustWorkspaceMcp = payload.agyPtcTrustWorkspaceMcp;
   }
-  writeFileSync(target, JSON.stringify(next, null, 2) + '\n', 'utf-8');
+  const tmpTarget = join(
+    dirname(target),
+    `.policy.json.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    writeFileSync(tmpTarget, JSON.stringify(next, null, 2) + '\n', 'utf-8');
+    renameSync(tmpTarget, target);
+  } catch (err) {
+    try {
+      unlinkSync(tmpTarget);
+    } catch {}
+    throw err;
+  }
   return { ok: true, policyFile: target, ...next };
 }
 
@@ -516,19 +593,16 @@ function runCliCommand(binPath, args, { env = process.env, timeoutMs = 15000 } =
 
 installEpipeGuard();
 
-const pluginRoot = resolvePluginRoot();
-const dataDir = resolveDataDir();
-const binPath = resolveBinary(pluginRoot);
-
-if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
-  const { SidecarApp } = await import('sidecar_sdk');
-  const app = new SidecarApp();
+export function registerSidecarRoutes(app) {
   const uiHtml = buildUiHtml();
 
   app.page('/', () => uiHtml);
   app.page('/ui.html', () => uiHtml);
 
   app.api('/api/overview', () => {
+    const pluginRoot = getPluginRoot();
+    const dataDir = getDataDir();
+    const binPath = getBinPath(pluginRoot, dataDir);
     const liveStatus = readJsonSafe(join(dataDir, 'live-status.json'), {
       active: false,
       totalRuns: 0,
@@ -549,19 +623,22 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
         dataDir,
         pluginRoot,
         binPath,
-        binExists: existsSync(binPath),
+        binExists: hasResolvedBinary(binPath),
       },
     };
   }, 'GET');
 
   app.api('/api/logs', (_data, req) => {
+    const dataDir = getDataDir();
     const url = new URL(req?.url || '/api/logs', 'http://localhost');
     const id = url.searchParams.get('id');
     if (id) {
       return { entry: findEntry([loadMergedEntries(dataDir, true), loadMergedEntries(dataDir, false)], id) };
     }
     const errorsOnly = url.searchParams.get('errorsOnly') === '1';
-    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit && rawLimit.trim() !== '' ? Number(rawLimit) : 50;
+    const limit = Math.min(200, Math.max(1, Math.floor(Number.isFinite(parsedLimit) ? parsedLimit : 50)));
     const q = (url.searchParams.get('q') || '').trim().toLowerCase();
 
     let entries = loadMergedEntries(dataDir, errorsOnly);
@@ -579,30 +656,56 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   }, 'GET');
 
   app.api('/api/logs/clear', () => {
+    const dataDir = getDataDir();
+    const activeFiles = ['executions.jsonl', 'errors.jsonl', 'events.jsonl'];
+    const rotatedFiles = ['executions.jsonl.1', 'errors.jsonl.1', 'events.jsonl.1'];
+    const warnings = [];
     for (const logsDir of discoverLogDirs(dataDir)) {
-      for (const name of ['executions.jsonl', 'errors.jsonl', 'executions.jsonl.1', 'errors.jsonl.1']) {
+      for (const name of activeFiles) {
         const p = join(logsDir, name);
-        if (existsSync(p)) writeFileSync(p, '', 'utf-8');
         jsonlTailCache.delete(p);
+        try {
+          if (existsSync(p)) writeFileSync(p, '', 'utf-8');
+        } catch (err) {
+          warnings.push(`${name}: ${err?.message || err}`);
+        }
+      }
+      for (const name of rotatedFiles) {
+        const p = join(logsDir, name);
+        jsonlTailCache.delete(p);
+        try {
+          if (existsSync(p)) unlinkSync(p);
+        } catch (err) {
+          warnings.push(`${name}: ${err?.message || err}`);
+        }
       }
     }
-    return { ok: true };
+    return warnings.length > 0 ? { ok: true, warnings } : { ok: true };
   }, 'POST');
 
-  app.api('/api/policy', () => readPolicy(dataDir), 'GET');
-  app.api('/api/policy', data => writePolicy(dataDir, data), 'POST');
+  app.api('/api/policy', () => readPolicy(getDataDir()), 'GET');
+  app.api('/api/policy', data => writePolicy(getDataDir(), data), 'POST');
 
   app.api('/api/doctor', async () => {
+    const pluginRoot = getPluginRoot();
+    const binPath = getBinPath(pluginRoot, getDataDir());
     return await runCliCommand(binPath, ['doctor', '--plugin-dir', pluginRoot], {
       timeoutMs: 15000,
     });
   }, 'POST');
 
   app.api('/api/bench', async () => {
+    const binPath = getBinPath(getPluginRoot(), getDataDir());
     return await runCliCommand(binPath, ['bench', '--recent', '15'], {
       timeoutMs: 15000,
     });
   }, 'POST');
+}
+
+if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+  const { SidecarApp } = await import('sidecar_sdk');
+  const app = new SidecarApp();
+  registerSidecarRoutes(app);
 
   await app.run();
 
