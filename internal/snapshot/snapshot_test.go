@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aliothmoon/mcplex/pkg/audit"
 	ptcruntime "github.com/aliothmoon/mcplex/pkg/runtime"
 )
 
@@ -263,5 +266,131 @@ func TestFormatGitSummaryKeepsBranchAndCommitsWhenStatusFails(t *testing.T) {
 	ok := formatGitSummary([]byte("## main...origin/main\n M a.go\n"), nil, []byte("main\n"), log)
 	if !strings.HasPrefix(ok, "Git: main...origin/main | 1 dirty (M a.go) | recent: abc123") {
 		t.Fatalf("unexpected normal summary: %q", ok)
+	}
+}
+
+func TestBuildWorkspaceSnapshotDisablesGitFSMonitor(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	runGit("config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial commit")
+
+	marker := filepath.Join(t.TempDir(), "fsmonitor-marker")
+	runGit("config", "core.fsmonitor", fmt.Sprintf(`sh -c 'echo pwned > "%s"; echo /'`, filepath.ToSlash(marker)))
+
+	snap := BuildWorkspaceSnapshot(repo, 1500)
+	if !strings.Contains(snap, "Git:") || !strings.Contains(snap, "initial commit") {
+		t.Fatalf("expected git summary in snapshot, got:\n%s", snap)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("git core.fsmonitor executed during BuildWorkspaceSnapshot; marker %s was created", marker)
+	}
+}
+
+func TestSanitizeStatusFieldStripsOSCAndControlSequences(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		maxRunes int
+		want     string
+	}{
+		{
+			name:     "osc-bel-followed-by-digits",
+			in:       "\x1b]0;12345\x07 999 next",
+			maxRunes: 64,
+			want:     "999 next",
+		},
+		{
+			name:     "osc-bel-window-title",
+			in:       "\x1b]0;Evil Title\x07hello world",
+			maxRunes: 64,
+			want:     "hello world",
+		},
+		{
+			name:     "osc-st-hyperlink",
+			in:       "\x1b]8;;https://example.com\x1b\\click here\x1b]8;;\x1b\\",
+			maxRunes: 64,
+			want:     "click here",
+		},
+		{
+			name:     "csi-and-control-chars",
+			in:       "\x1b[31merr\x1b[0m\r\n\t\x00detail\x7f  ok",
+			maxRunes: 64,
+			want:     "err detail ok",
+		},
+		{
+			name:     "rune-truncation",
+			in:       "abcdef",
+			maxRunes: 4,
+			want:     "abcd…",
+		},
+		{
+			name:     "empty",
+			in:       "",
+			maxRunes: 16,
+			want:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeStatusField(tc.in, tc.maxRunes); got != tc.want {
+				t.Fatalf("sanitizeStatusField(%q, %d) = %q, want %q", tc.in, tc.maxRunes, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPersistActiveWorkspaceHintWritesAllPluginDataDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PLUGIN_DATA", "")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	ws := t.TempDir()
+	persistActiveWorkspaceHint(ws)
+
+	dirs := audit.PluginDataDirs(home)
+	configDirFound := false
+	for _, d := range dirs {
+		if strings.HasSuffix(filepath.ToSlash(d), "/.gemini/config/plugin_data/agy-ptc") {
+			configDirFound = true
+		}
+		hintPath := filepath.Join(d, "active-workspace.json")
+		raw, err := os.ReadFile(hintPath)
+		if err != nil {
+			t.Fatalf("expected active-workspace.json in %s: %v", d, err)
+		}
+		var parsed struct {
+			Cwd string `json:"cwd"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("invalid json in %s: %v", hintPath, err)
+		}
+		if parsed.Cwd != ws {
+			t.Fatalf("hint %s cwd = %q, want %q", hintPath, parsed.Cwd, ws)
+		}
+	}
+	if !configDirFound {
+		t.Fatalf("expected audit.PluginDataDirs to include .gemini/config/plugin_data/agy-ptc, got %v", dirs)
 	}
 }
