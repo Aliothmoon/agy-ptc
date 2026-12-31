@@ -349,19 +349,27 @@ function tryCreateLockFile(lockPath, token) {
     closeSync(fd);
   } catch (err) {
     const code = err?.code;
-    if (code === "EEXIST" || code === "EPERM" || code === "EACCES") {
-      return null;
+    if (code === "EEXIST") {
+      return { release: null, permErr: null };
+    }
+    // On Windows, a just-unlinked lock file can briefly return EPERM/EACCES (pending delete);
+    // on POSIX, EPERM/EACCES means the directory is not writable and should fail fast.
+    if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+      return { release: null, permErr: err };
     }
     throw err;
   }
 
-  return async () => {
-    try {
-      const raw = readFileSync(lockPath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (parsed?.token !== token) return;
-      await retryFsOp(() => unlinkSync(lockPath), 10, 20);
-    } catch {}
+  return {
+    release: async () => {
+      try {
+        const raw = readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed?.token !== token) return;
+        await retryFsOp(() => unlinkSync(lockPath), 10, 20);
+      } catch {}
+    },
+    permErr: null,
   };
 }
 
@@ -374,10 +382,19 @@ export async function acquireBootstrapLock(
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const deadline = Date.now() + waitMs;
   let delayMs = 25;
+  let consecutivePermErrors = 0;
 
   while (true) {
-    const acquired = tryCreateLockFile(lockPath, token);
-    if (acquired) return acquired;
+    const attempt = tryCreateLockFile(lockPath, token);
+    if (attempt.release) return attempt.release;
+    if (attempt.permErr) {
+      consecutivePermErrors++;
+      if (consecutivePermErrors >= 8) {
+        throw attempt.permErr;
+      }
+    } else {
+      consecutivePermErrors = 0;
+    }
 
     if (isLockFileStale(lockPath, staleMs)) {
       let reclaimFd = -1;
@@ -403,14 +420,13 @@ export async function acquireBootstrapLock(
               unlinkSync(lockPath);
             } catch {}
             const reclaimed = tryCreateLockFile(lockPath, token);
-            if (reclaimed) return reclaimed;
+            if (reclaimed.release) return reclaimed.release;
           }
         } finally {
           try {
             unlinkSync(reclaimPath);
           } catch {}
         }
-        continue;
       }
     }
 
@@ -710,6 +726,7 @@ async function runDirect(args) {
 function runSupervisedMCP(args) {
   const dataDir = resolveDataDir(args);
   let shuttingDown = false;
+  let fatalExiting = false;
   let hostUseContentLength = false;
   let savedInitParams = null;
   let sawInitializedNotif = false;
@@ -836,7 +853,9 @@ function runSupervisedMCP(args) {
 
   function handleWorkerSpawnError(w, binPath, err) {
     if (worker === w) worker = null;
-    if (shuttingDown || w.closingForReload) return;
+    if (shuttingDown || fatalExiting || w.closingForReload) return;
+    fatalExiting = true;
+    w.spawnFailed = true;
     const reason = `PTC worker spawn error (${err.message}); check agy-ptc installation.`;
     process.stderr.write(`agy-ptc worker spawn error (${binPath}): ${err.message}\n`);
     failInFlightRequests(reason);
@@ -918,6 +937,7 @@ function runSupervisedMCP(args) {
         return;
       }
       if (worker === w) worker = null;
+      if (w.spawnFailed || fatalExiting) return;
       if (shuttingDown) {
         process.exit(0);
       }
@@ -978,7 +998,7 @@ function runSupervisedMCP(args) {
   }
 
   const parseHostIn = createRpcFramer((raw, useCL) => {
-    if (shuttingDown) return;
+    if (shuttingDown || fatalExiting) return;
     hostUseContentLength = useCL;
 
     let parsed = null;
@@ -1004,7 +1024,7 @@ function runSupervisedMCP(args) {
           bootstrapping = ensureBootstrappedBinary(dataDir)
             .then((downloadedBin) => {
               bootstrapping = null;
-              if (shuttingDown || worker) return;
+              if (shuttingDown || fatalExiting || worker) return;
               const firstIsInit =
                 pendingFrames.length > 0 &&
                 pendingFrames[0].parsed &&
@@ -1051,7 +1071,7 @@ function runSupervisedMCP(args) {
   });
 
   function shutdown() {
-    if (shuttingDown) return;
+    if (shuttingDown || fatalExiting) return;
     shuttingDown = true;
     if (!worker || !worker.proc) {
       process.exit(0);

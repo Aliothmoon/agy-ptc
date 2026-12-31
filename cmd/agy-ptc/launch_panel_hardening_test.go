@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -636,5 +637,57 @@ console.log('PANEL_OK');
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "PANEL_OK") {
 		t.Fatalf("sidecar panel hardening check failed: err=%v\n%s", err, out)
+	}
+}
+
+func TestLaunchMjsBootstrapLockUnunlinkableStaleTimesOut(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	launchScript, err := filepath.Abs(filepath.Join("..", "..", "plugin", "scripts", "launch.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	// A directory at .bootstrap.lock cannot be unlinked via unlinkSync: acquireBootstrapLock must hit waitMs
+	// cleanly rather than spinning forever on reclaim failure.
+	lockDir := filepath.Join(binDir, ".bootstrap.lock")
+	if err := os.Mkdir(lockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockDir, past, past)
+
+	script := `
+import { pathToFileURL } from 'node:url';
+const [launchPath, binDir] = process.argv.slice(1);
+const mod = await import(pathToFileURL(launchPath).href);
+const started = Date.now();
+try {
+  await mod.acquireBootstrapLock(binDir, { staleMs: 1000, waitMs: 250 });
+  console.error('unexpectedly acquired lock');
+  process.exit(2);
+} catch (err) {
+  console.log(JSON.stringify({ msg: err.message, code: err.code || '', elapsedMs: Date.now() - started }));
+}
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", script, launchScript, binDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("acquireBootstrapLock did not return cleanly (possible spin loop): err=%v\n%s", err, out)
+	}
+	var res struct {
+		Msg       string `json:"msg"`
+		Code      string `json:"code"`
+		ElapsedMs int    `json:"elapsedMs"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		t.Fatalf("unmarshal failed: %v\nraw: %s", err, out)
+	}
+	if res.ElapsedMs > 3000 {
+		t.Fatalf("expected quick timeout/error, took %dms: %+v", res.ElapsedMs, res)
 	}
 }

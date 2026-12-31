@@ -420,8 +420,8 @@ func detectGitSummary(ws string) string {
 	)
 	git := func(out *[]byte, errp *error, args ...string) {
 		defer wg.Done()
-		// Disable core.fsmonitor to avoid executing untrusted .git/config hooks on SessionStart.
-		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false"}, args...)...)
+		// Disable core.fsmonitor and log.showSignature to avoid executing untrusted .git/config hooks or gpg.program on SessionStart.
+		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, args...)...)
 		cmd.Dir = ws
 		cmd.WaitDelay = 200 * time.Millisecond
 		hideWindow(cmd)

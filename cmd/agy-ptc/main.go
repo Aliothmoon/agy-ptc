@@ -685,10 +685,10 @@ func validatePluginStrict(agyBin, target string, timeout time.Duration) error {
 	valCmd := exec.CommandContext(ctx, agyBin, "plugin", "validate", "--strict", target)
 	valCmd.WaitDelay = 500 * time.Millisecond
 	valOut, valErr := valCmd.CombinedOutput()
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("agy plugin validate --strict timed out after %s", timeout)
-	}
 	if valErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("agy plugin validate --strict timed out after %s", timeout)
+		}
 		msg := strings.TrimSpace(string(valOut))
 		if msg == "" {
 			msg = valErr.Error()

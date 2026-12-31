@@ -297,12 +297,23 @@ func TestBuildWorkspaceSnapshotDisablesGitFSMonitor(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "fsmonitor-marker")
 	runGit("config", "core.fsmonitor", fmt.Sprintf(`sh -c 'echo pwned > "%s"; echo /'`, filepath.ToSlash(marker)))
 
+	// Also configure log.showSignature=true with a dummy gpg.program to verify git log does not invoke it.
+	gpgMarker := filepath.Join(t.TempDir(), "gpg-marker")
+	runGit("config", "log.showSignature", "true")
+	runGit("config", "gpg.program", fmt.Sprintf(`sh -c 'echo gpg > "%s"'`, filepath.ToSlash(gpgMarker)))
+
 	snap := BuildWorkspaceSnapshot(repo, 1500)
 	if !strings.Contains(snap, "Git:") || !strings.Contains(snap, "initial commit") {
 		t.Fatalf("expected git summary in snapshot, got:\n%s", snap)
 	}
+	if strings.Contains(snap, "status unavailable") {
+		t.Fatalf("expected git status to complete (not fall back to status unavailable), got:\n%s", snap)
+	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("git core.fsmonitor executed during BuildWorkspaceSnapshot; marker %s was created", marker)
+	}
+	if _, err := os.Stat(gpgMarker); !os.IsNotExist(err) {
+		t.Fatalf("git gpg.program executed during BuildWorkspaceSnapshot; marker %s was created", gpgMarker)
 	}
 }
 

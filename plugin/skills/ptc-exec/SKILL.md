@@ -104,4 +104,4 @@ return prev.slice(0, 25);
 - `ast.outline(path)` -> single `FileOutline`, while `ast.outlines(paths)` -> `FileOutline[]` (max 50 files); `ast.search(...)` -> `Array<{ file, kind, name, signature?, startLine, endLine }>`; `ast.read(path, sym, { lineNumbers? })`.
 - `sh.exec(cmd, opts?)` runs a shell command and returns `{ ok, exitCode, timedOut, output, durationMs }` (no `.stdout`/`.stderr`); `sh.run(file, args?, opts?)` takes an executable plus an `args[]` array (never a full shell string) and returns `{ ok, exitCode, timedOut, stdout, stderr, durationMs, truncated? }` (no `.output`).
 - `sh.checks(items, opts?)`: max 12 commands per call; `compact` defaults to `true` (pass `compact: false` for full output).
-- `git.branch(...)` and `git.query(...)` accept read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.
+- `git.branch(repoDir?)` lists branches (`branch --list -v`); `git.query(...)` accepts read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.

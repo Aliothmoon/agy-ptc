@@ -20,7 +20,7 @@ Use **`mcp_agy-ptc_vm_exec`** (eagerly loaded native tool) to collapse multi-ste
   - `await search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults? })` -> `Array<{ file, line, column, text, match, before?, after? }>`; `{ filesOnly: true }` -> `string[]`, `{ count: true }` -> `{ [file]: n }`
   - `await search.glob(pattern, { path?, maxResults?, detail? })` -> `string[]` (`{ detail: true }` -> `[{ path, size, mtimeMs }]`; use `*` and `{a,b}`, not regex `|`)
 - **`ast`**:
-  - `await ast.outline(path)` -> `FileOutline` (`{ file, totalLines, symbols: [{ kind, name, signature?, startLine, endLine }] }`); `await ast.outlines(paths)` -> `FileOutline[]` (max 50; Go `go/parser` + Tree-sitter for C/C++/Rust/Py/TS/TSX/JS/Java/Kotlin/C#/MD)
+  - `await ast.outline(path)` -> `FileOutline` (`{ file, totalLines, symbols: [{ kind, name, signature?, startLine, endLine }] }`); `await ast.outlines(paths)` -> `FileOutline[]` (max 50; Go `go/parser` + Tree-sitter for C/C++/Rust/Py/TS/TSX/JS/Java/Kotlin/C#, plus MD)
   - `await ast.read(path, "Type::method")` -> `{ kind, name, startLine, endLine, text }` (also `Type.method`, bare `name`)
   - `await ast.enclosingSymbol(path, line)` -> `{ kind, name, startLine, endLine } | null` · `await ast.search(pattern, { path?, glob?, kind?, ignoreCase?, maxResults? })` -> `Array<{ file, kind, name, signature?, startLine, endLine }>`
 - **`fs`**:
