@@ -140,7 +140,7 @@ $env:CGO_ENABLED="0"; go build -trimpath -ldflags="-s -w" -o agy-ptc.exe ./cmd/a
 
 ## 沙箱 TypeScript API 速查
 
-`code` 作为 `async` TypeScript 函数体直接编译（原生支持顶层 `await`、`print()`/`console.log()` 与 `return`）。内置丰富标准全局对象并支持 `import ... from "node:<mod>"` 与动态 `await import("node:...")`（涵盖 `Buffer`、`zlib`、`util`、`assert`、`events`、`querystring`、`string_decoder`、`module`、`path`、`crypto`、`URL`/`URLSearchParams`、`TextEncoder`/`TextDecoder`、`btoa`/`atob`、`performance`、`setTimeout`、`structuredClone`、`sleep` 及只读 `process` / `os`）。调用时请传入当前工作区根目录 `cwd`。
+`code` 作为 `async` TypeScript 函数体直接编译（原生支持顶层 `await`、`print()`/`console.log()` 与 `return`）。内置丰富标准全局对象并支持 `import ... from "node:<mod>"` 与动态 `await import("node:...")`（涵盖 `Buffer`、`zlib`、`util`、`assert`、`events`、`querystring`、`string_decoder`、`path`、`crypto`、`URL`/`URLSearchParams`、`TextEncoder`/`TextDecoder`、`btoa`/`atob`、`performance`、`setTimeout`、`structuredClone`、`sleep` 及只读 `process` / `os`；`node:module` 仅支持 `import`/`require`，`globalThis.module` 为 `undefined`）。调用时请传入当前工作区根目录 `cwd`。
 
 ### 多行代码传参（`P` / `payloads`）
 将多行替换代码放入顶层 `payloads: { newFn: "..." }`，在 `code` 中通过 `P.newFn` 引用，彻底规避多层 JSON 字符串转义问题；缺失的 `P.<key>` 会在编译期零副作用拦截。
@@ -156,7 +156,7 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
 - `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })`（默认 `2 MB`，传 `{ maxBytes }` 最高 `16 MB`；自动解压 `.gz` 文本、透明解码 UTF-16LE/BE BOM 日志，并对非 UTF-8 文件自动回退解码 GBK/GB18030/Shift-JIS）
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)`（默认 `sha256`）
-- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)`（含数值 `mtimeMs`）· `fs.list(path, { detail? })`（`string[]`）· `fs.tree(path, depth?)`（`string[]`）
+- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` -> `{ path, size, isDir, modTime, mtimeMs }`（无 `.isDirectory()`）· `fs.list(dir, { detail? })` -> `string[]`（`{ detail: true }` 返回 `{ name, isDir, size }[]`）· `fs.tree(path, depth?)`（`string[]`）
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
 - `search.glob(pattern, { path?, maxResults?, detail? })`（支持 `{a,b}` 花括号；`{ detail: true }` 返回 `[{ path, size, mtimeMs }]`）
 
@@ -168,6 +168,7 @@ const sym = await ast.enclosingSymbol("pkg/sandbox/executor.go", 320);
 const matches = await ast.search("Execute", { path: "pkg/sandbox", kind: "method" });
 ```
 - Go 采用标准库 `go/parser` 精确解析；C、C++、Rust、Python、TypeScript、TSX、JavaScript、Java、Kotlin、C# 与 Markdown 采用纯 Go **Tree-sitter**（`gotreesitter`）精确提取函数、类与方法边界，并内置按 mtime 校验的有界 LRU 大纲缓存。
+- `ast.outline(path)` 返回单个 `FileOutline`，`ast.outlines(paths)` 返回 `FileOutline[]`（单次上限 50 个文件），`ast.search(...)` 返回 `Array<{ file, kind, name, signature?, startLine, endLine }>`。
 
 ### 低 Token 原子编辑（`edit.*`）与按需事务回滚（`tx.*`）
 默认使用 `edit.apply` 一次性提交所有文件修改（写入前先完成全部文件 hunk 校验；若后续 `sh.checks` 失败则保留磁盘修改，下一轮只需发增量补丁）：
@@ -208,6 +209,7 @@ const checks = await sh.checks(["go vet ./...", "go test ./pkg/compiler/..."]);
 const pkgs = await sh.run("go", ["list", "-json", "./..."]); // 直接传参，零 shell 转义问题
 ```
 - 只读 `git.*`：`status`、`diff`、`log`、`show`、`branch`、`blame` 及 `query`（支持 `rev-parse`、`grep`、`for-each-ref`、`show-ref`、`rev-list`、`ls-files`、`ls-tree`、`merge-base`、`describe`、`worktree list`、`stash list`、`stash show`）。
+- `sh.exec(cmd)` 执行 shell 命令字符串并返回 `{ ok, exitCode, output, ... }`（无 `.stdout`/`.stderr`）；`sh.run(file, args[])` 接收可执行文件名与参数数组（非整条 shell 字符串）并返回 `{ ok, exitCode, stdout, stderr, ... }`；`sh.checks` 单次最多 12 条命令且默认 `compact: true`（需完整输出请传 `compact: false`）。
 - 智能超时续期：未显式指定顶层 `timeoutMs` 时默认 `20s`；若内层 `sh.exec`、`sh.run`、`sh.checks` 或 `t.verify` 显式传入更大的 `timeoutMs`/`timeoutSec`，自动放宽执行 deadline（最高 `120s`）。
 
 ### 会话状态（`state.*`）与外部 MCP 桥接（`tools.*`、`mcp.*`）
@@ -219,7 +221,7 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- **工作区共享与多智能体隔离**：普通 `state` 键值按工作区持久化共享（单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区总上限 `8 MiB`）。多并发子智能体或 swarm 共享同一 `cwd` 时，请使用 `state.ns("<role>")` 或在 `mcp_agy-ptc_vm_exec` 传入 `namespace: "<role>"` 隔离键空间；溢出句柄（`__result_N` / `__last_result`）在命名空间内仍可直接读取与分页。
+- **工作区共享与多智能体隔离**：`state.*` 均为同步方法（`state.get(key)` 缺失时返回 `null`，`state.delete(key)` 返回 `{ deleted: boolean }`）；普通 `state` 键值按工作区持久化共享（单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区总上限 `8 MiB`）。多并发子智能体或 swarm 共享同一 `cwd` 时，请使用 `state.ns("<role>")` 或在 `mcp_agy-ptc_vm_exec` 传入 `namespace: "<role>"` 隔离键空间；溢出句柄（`__result_N` / `__last_result`）在命名空间内仍可直接读取与分页。
 - 超长输出（`>9.6 KB`）自动存入 `state.get("__result_N")`，提供 CommonMark 代码围栏安全截断、结构化 `Digest` 摘要与整行分页（`print(state.page("__result_1", 2))`）。
 - 自动发现全局 `~/.gemini/config/mcp_config.json` 与已启用插件的 `mcp_config.json`；对于由 `agy` CLI 私有托管 OAuth 凭据的远程 MCP 服务（如 `sentry`），遇到 HTTP `401`/`403` 时快速返回 `NeedsApproval`，引导模型直接走宿主原生 `call_mcp_tool`（无需重登）。
 

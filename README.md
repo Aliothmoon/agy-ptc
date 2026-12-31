@@ -140,7 +140,7 @@ Allow `mcp(agy-ptc_vm/exec)` so PTC runs without repetitive approval prompts, an
 
 ## Sandbox TypeScript API Reference
 
-`code` runs as an `async` TypeScript function body (`top-level await`, `print()`/`console.log()`, and `return` work directly). Built-in Node globals and `import ... from "node:<mod>"` / `await import("node:...")` are available out of the box (`Buffer`, `zlib`, `util`, `assert`, `events`, `querystring`, `string_decoder`, `module`, `path`, `crypto`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, `performance`, `setTimeout`, `structuredClone`, `sleep`, read-only `process` & `os`). Always pass the active workspace root in `cwd`.
+`code` runs as an `async` TypeScript function body (`top-level await`, `print()`/`console.log()`, and `return` work directly). Built-in Node globals and `import ... from "node:<mod>"` / `await import("node:...")` are available out of the box (`Buffer`, `zlib`, `util`, `assert`, `events`, `querystring`, `string_decoder`, `path`, `crypto`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, `performance`, `setTimeout`, `structuredClone`, `sleep`, read-only `process` & `os`; `node:module` is available via `import`/`require` only, while `globalThis.module` is `undefined`). Always pass the active workspace root in `cwd`.
 
 ### Payloads (`P` / `payloads`)
 Pass multiline code or templates in top-level `payloads: { newFn: "..." }` and reference `P.newFn` inside `code`—eliminating nested JSON string escaping errors. Missing `P.<key>` references fail preflight **before** any side effects run.
@@ -156,7 +156,7 @@ const tail = await fs.read("app.log.gz", { tail: 80, lineNumbers: true });
 ```
 - `fs.read(path, { startLine?, endLine?, tail?, lineNumbers?, maxBytes? })` (`2 MB` default, up to `16 MB` via `{ maxBytes }`; transparently gunzips `.gz`, decodes UTF-16LE/BE BOM, and auto-falls back to GBK/GB18030/Shift-JIS on non-UTF-8 files)
 - `fs.cat(paths, opts?)` -> `{ [path]: text | null }` · `fs.bytes(path, { offset?, length? })` -> `Buffer` · `fs.hash(path, algo?)` (`sha256` default)
-- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` (incl. `mtimeMs`) · `fs.list(path, { detail? })` (`string[]`) · `fs.tree(path, depth?)` (`string[]`)
+- `fs.write(path, content, { eol? })` · `fs.mkdir` · `fs.rm` · `fs.rename` · `fs.cp` · `fs.exists(path)` · `fs.stat(path)` -> `{ path, size, isDir, modTime, mtimeMs }` (no `.isDirectory()`) · `fs.list(dir, { detail? })` -> `string[]` (`{ detail: true }` -> `{ name, isDir, size }[]`) · `fs.tree(path, depth?)` (`string[]`)
 - `search.rg(pattern, { path?, glob?, literal?, ignoreCase?, contextLines?, maxResults?, filesOnly?, count? })`
 - `search.glob(pattern, { path?, maxResults?, detail? })` (supports `{a,b}` braces; `{ detail: true }` returns `[{ path, size, mtimeMs }]`)
 
@@ -168,6 +168,7 @@ const sym = await ast.enclosingSymbol("pkg/sandbox/executor.go", 320);
 const matches = await ast.search("Execute", { path: "pkg/sandbox", kind: "method" });
 ```
 - Exact `go/parser` AST for Go + pure-Go **Tree-sitter** AST (`gotreesitter`) incl. class/impl methods across C, C++, Rust, Python, TypeScript, TSX, JavaScript, Java, Kotlin, C#, and Markdown, backed by a bounded mtime-validated LRU outline cache.
+- `ast.outline(path)` returns a single `FileOutline`, `ast.outlines(paths)` returns `FileOutline[]` (max 50 files), and `ast.search(...)` returns `Array<{ file, kind, name, signature?, startLine, endLine }>`.
 
 ### Low-Token Edits (`edit.*`) & Opt-In Transactions (`tx.*`)
 Choose the lowest-token edit mode (`edit.apply` validates **every** hunk across all files before touching disk; keep edits on check failure so the next turn sends only the fix):
@@ -209,6 +210,7 @@ const checks = await sh.checks(["go vet ./...", "go test ./pkg/compiler/..."]);
 const pkgs = await sh.run("go", ["list", "-json", "./..."]); // direct argv, no shell quoting issues
 ```
 - Read-only `git.*`: `status`, `diff`, `log`, `show`, `branch`, `blame`, and `query` (`rev-parse`, `grep`, `for-each-ref`, `show-ref`, `rev-list`, `ls-files`, `ls-tree`, `merge-base`, `describe`, `worktree list`, `stash list`, `stash show`).
+- `sh.exec(cmd)` runs a shell string and returns `{ ok, exitCode, output, ... }` (no `.stdout`/`.stderr`); `sh.run(file, args[])` takes an executable + args array (not a shell string) and returns `{ ok, exitCode, stdout, stderr, ... }`; `sh.checks` accepts up to 12 commands and defaults to `compact: true` (pass `compact: false` for full output).
 - Smart deadline extension: omitting top-level `timeoutMs` defaults to `20s`, and automatically extends up to `120s` when an inner `sh.exec`, `sh.run`, `sh.checks`, or `t.verify` explicitly passes a larger `timeoutMs`/`timeoutSec`.
 
 ### Session State (`state.*`) & External MCP Bridge (`tools.*`, `mcp.*`)
@@ -220,7 +222,7 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- **Workspace-shared `state` & multi-agent isolation**: Ordinary `state` keys persist per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` total). Concurrent subagents or swarm workers sharing one `cwd` should isolate keys via `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; session spill handles (`__result_N` / `__last_result`) remain directly readable across namespaces.
+- **Workspace-shared `state` & multi-agent isolation**: All `state.*` methods are synchronous (`state.get(key)` returns `null` when missing; `state.delete(key)` returns `{ deleted: boolean }`), and ordinary `state` keys persist per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` total). Concurrent subagents or swarm workers sharing one `cwd` should isolate keys via `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; session spill handles (`__result_N` / `__last_result`) remain directly readable across namespaces.
 - Oversized outputs (`>9.6 KB`) auto-save to `state.get("__result_N")` with CommonMark fence-safe truncation, a structural `Digest`, and line-aligned paging (`print(state.page("__result_1", 2))`).
 - Discovers both global `~/.gemini/config/mcp_config.json` and enabled plugin `mcp_config.json` servers. Remote OAuth MCP servers managed privately by `agy` CLI fast-fail HTTP `401`/`403` with `NeedsApproval`, guiding the agent to call native `call_mcp_tool` directly without asking the user to re-login.
 

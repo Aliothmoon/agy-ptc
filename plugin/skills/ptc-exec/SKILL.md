@@ -18,10 +18,10 @@ description: >-
 
 - `code` is compiled with `esbuild` (`TypeScript -> ES2020`) before any host operation runs. Syntax errors or missing `P.<key>` references fail preflight with **0 side effects** and exact 1-based line numbers.
 - Top-level `await`, `print()` / `console.log()` stdout, and `return` work directly. Do **not** wrap `code` in `async function main() {}`. Calling `print()` without `return` streams raw unescaped stdout directly under the full inline budget (auto-spilling to `state.get("__last_result")` if oversized) — ideal for multiline code, diffs, and log summaries.
-- `import type { ... } from "..."` and `import ... from "node:<mod>"` are handled automatically; Node-compatible globals & modules (`Buffer`, `zlib`, `util`, `assert`, `events`, `querystring`, `string_decoder`, `path`, `crypto`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, timers, `structuredClone`, `performance.now()`, `await sleep(ms)`, read-only `process` with `env` redacted, and info-only `os`) are available out-of-the-box alongside host capabilities (`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `state`, `tools`, `mcp`).
+- `import type { ... } from "..."` and `import ... from "node:<mod>"` are handled automatically; Node-compatible globals & modules (`Buffer`, `zlib`, `util`, `assert`, `events`, `querystring`, `string_decoder`, `path`, `crypto`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, timers, `structuredClone`, `performance.now()`, `await sleep(ms)`, read-only `process` with `env` redacted, and info-only `os`) are available out-of-the-box alongside host capabilities (`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `state`, `workspaces`, `tools`, `mcp`).
 - Read-only `git.*` probes and `sh.exec` (`settle: true`, `15s` default timeout) return structured `{ ok: false, timedOut, ... }` / diagnostic strings instead of crashing `Promise.all`.
 - **Op budget**: each exec allows at most **400 host calls** (every `fs.*` / `search.*` / `state.*` / `sh.*` / ... call counts); beyond that it fails with `op budget exceeded (400 host calls)`. Batch (`fs.tree`, `fs.cat`, `ast.outlines`, `sh.checks`) or split the program instead of looping one call per item.
-- **Timeouts & Process-Tree Protection**: `mcp_agy-ptc_vm_exec` enforces a **`20s` default deadline** (`timeoutMs: 20000`, configurable `500..120000`) and automatically terminates entire child process trees + closes inherited pipes on timeout so runaway commands never hang.
+- **Timeouts & Process-Tree Protection**: `mcp_agy-ptc_vm_exec` enforces a **`20s` default deadline** (auto-extending up to `120s` when an inner `sh.*` / `t.verify` requests a larger timeout, or capped strictly when top-level `timeoutMs` (`500..120000`) is set) and automatically terminates entire child process trees + closes inherited pipes on timeout so runaway commands never hang.
 - **Fast Checks vs. Long Background Tasks**: Run `<15s` checks (`go vet`, `tsc --noEmit`, lint, package-scoped unit tests) inside `sh.checks` / `tx.verify`. For `>15s` full test suites, heavy builds, or `IsDaemon: true` servers, hand off to native `run_command(WaitMsBeforeAsync: 500..2000)` + `manage_task` so `/tasks` streams live logs and wakes the session automatically.
 
 ## 2. Low-Token Edits (`edit`) & Opt-In Rollback (`tx`)
@@ -56,7 +56,7 @@ await edit.apply({
 const check = await sh.checks([
   { name: "vet", command: "go vet ./..." },
   { name: "unit", command: "go test ./internal/service/...", cwd: "." },
-]); // Also accepts string[] and top-level { cwd, concurrency, timeoutSec, compact }
+]); // Also accepts string[] (max 12 commands) and { cwd, concurrency, timeoutSec, compact }; compact defaults true (pass compact: false for full output)
 
 return check.ok ? { ok: true, summary: check.summary } : { ok: false, failures: check.failures };
 ```
@@ -85,7 +85,7 @@ if (hits.length > 0) {
 - **`print(...)` / `console.log(...)` without `return`**: Streams raw unescaped stdout directly under the full inline budget (`<= 9,600 B`, no `Logs:`/`Result: null` wrapper, no JSON `\n`/`\"`/`\\` escaping). Best for multiline code, diffs, tables, and log reports.
 - **`return` a `string`**: Outputs raw unescaped text under `Result:`.
 - **`return { ... }`**: Outputs compact JSON; if you both `print()` and `return`, the inline budget is shared dynamically between stdout and `Result:`.
-- **Workspace-Shared `state` & Multi-Agent Isolation**: Ordinary `state.set/get/keys/clear` entries persist per workspace with a **`2,228,224 B` (`~2.1 MiB`) per-key hard cap** and **`8 MiB` workspace total** (store compact filtered summaries rather than raw multi-MB blobs). When multiple subagents or swarm workers run concurrently on the same `cwd`, they share flat `state` keys by default — pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec` or call `const ns = state.ns("<role>"); ns.set("entries", ...)` so workers never overwrite or `clear()` each other's keys.
+- **Workspace-Shared `state` & Multi-Agent Isolation**: All `state.set/get/keys/delete/clear` calls are **synchronous** (`state.get(key)` returns `null` when missing; `state.delete(key)` returns `{ deleted: boolean }`), persisting per workspace with a **`2,228,224 B` (`~2.1 MiB`) per-key hard cap** and **`8 MiB` workspace total** (store compact filtered summaries rather than raw multi-MB blobs). When multiple subagents or swarm workers run concurrently on the same `cwd`, they share flat `state` keys by default — pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec` or call `const ns = state.ns("<role>"); ns.set("entries", ...)` so workers never overwrite or `clear()` each other's keys.
 - **Auto-Spill to `state`**: If either `print()` stdout or a `return` value exceeds `9,600` UTF-8 bytes, `AgyPTC` saves the intact payload in memory under `state.get("__result_N")` (named on line 1, with `"__last_result"` aliasing the latest spill) instead of spilling to `output.txt`. Long text is shown page by page; continue with `print(state.page('__result_N', 2))` (`-1` = last page; key-bound so concurrent calls never mix). Objects come with their `Shape` (and `Digest` for Markdown/logs/JSON); slice them in the next turn:
 
 ```ts
@@ -93,10 +93,15 @@ const prev = state.get("__last_result") as Array<{ file: string; line: number }>
 return prev.slice(0, 25);
 ```
 
-## 5. Less-Common `fs` / `git` Options
+## 5. Less-Common `fs` / `ast` / `sh` / `git` Shapes & Options
 
+- `fs.stat(path)` -> `{ path, size, isDir, modTime, mtimeMs }` (plain object; no Node `.isDirectory()` method).
+- `fs.list(dir, opts?)` -> `string[]` by default (dirs end with `/`); `{ detail: true }` -> `[{ name, isDir, size }]`.
 - `fs.write(path, content, { eol?: "lf" | "crlf" })`: default keeps the file's existing style; new `.bat`/`.cmd` files get CRLF.
 - `fs.bytes(path, { offset?, length? })`: negative `offset` counts from the end; `<= 2 MB` per call.
 - `fs.hash(path, algo?)`: streams files of any size; `sha256` default, also `sha512` / `sha1` / `md5`.
-- `fs.list(path, { detail: true })` -> `[{ name, isDir, size }]`; `fs.tree(path, depth?)` depth is clamped to `1..5`.
-- `git.query(...)` accepts read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.
+- `fs.tree(path, depth?)`: depth is clamped to `1..5`.
+- `ast.outline(path)` -> single `FileOutline`, while `ast.outlines(paths)` -> `FileOutline[]` (max 50 files); `ast.search(...)` -> `Array<{ file, kind, name, signature?, startLine, endLine }>`; `ast.read(path, sym, { lineNumbers? })`.
+- `sh.exec(cmd, opts?)` runs a shell command and returns `{ ok, exitCode, timedOut, output, durationMs }` (no `.stdout`/`.stderr`); `sh.run(file, args?, opts?)` takes an executable plus an `args[]` array (never a full shell string) and returns `{ ok, exitCode, timedOut, stdout, stderr, durationMs, truncated? }` (no `.output`).
+- `sh.checks(items, opts?)`: max 12 commands per call; `compact` defaults to `true` (pass `compact: false` for full output).
+- `git.branch(...)` and `git.query(...)` accept read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.

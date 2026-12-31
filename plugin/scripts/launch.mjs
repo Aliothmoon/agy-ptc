@@ -4,15 +4,19 @@ import { createHash } from "node:crypto";
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -39,7 +43,7 @@ function readManifestMeta() {
   }
 }
 
-function resolveDataDir(cliArgs) {
+export function resolveDataDir(cliArgs = []) {
   for (let i = 0; i < cliArgs.length; i++) {
     if (cliArgs[i] === "--data-dir" && cliArgs[i + 1]) {
       return cliArgs[i + 1];
@@ -50,7 +54,22 @@ function resolveDataDir(cliArgs) {
   }
   const envData = (process.env.PLUGIN_DATA || "").trim();
   if (envData) return envData;
-  return path.join(homedir(), ".gemini", "antigravity-cli", "plugin_data", "agy-ptc");
+
+  const home = homedir();
+  const candidates = [
+    path.join(home, ".gemini", "antigravity-cli", "plugin_data", "agy-ptc"),
+    path.join(home, ".gemini", "antigravity", "plugin_data", "agy-ptc"),
+    path.join(home, ".gemini", "config", "plugin_data", "agy-ptc"),
+  ];
+  for (const dir of candidates) {
+    if (isExecutableFile(path.join(dir, "bin", binName))) return dir;
+  }
+  for (const dir of candidates) {
+    try {
+      if (statSync(dir).isDirectory()) return dir;
+    } catch {}
+  }
+  return candidates[0];
 }
 
 function isExecutableFile(p) {
@@ -234,7 +253,221 @@ async function fetchBufferWithTimeout(url, timeoutMs = 60000) {
   }
 }
 
-async function ensureBootstrappedBinary(dataDir) {
+const TRANSIENT_FS_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
+const BOOTSTRAP_LOCK_STALE_MS = 120_000;
+const BOOTSTRAP_LOCK_WAIT_MS = 150_000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function retryFsOp(fn, attempts = 5, baseDelayMs = 40) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      if (!TRANSIENT_FS_ERRORS.has(err?.code) || i === attempts - 1) {
+        throw err;
+      }
+      await sleepMs(baseDelayMs * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+async function writeFileAtomic(filePath, content, encoding = "utf8") {
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    writeFileSync(tmpPath, content, encoding);
+    await retryFsOp(() => renameSync(tmpPath, filePath));
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+function isLockFileStale(lockPath, staleMs) {
+  try {
+    const st = statSync(lockPath);
+    const ageMs = Date.now() - st.mtimeMs;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    } catch {}
+    if (ageMs > staleMs) {
+      return true;
+    }
+    if (parsed && typeof parsed === "object") {
+      const pid = Number(parsed.pid);
+      const ts = Number(parsed.ts);
+      if (
+        (Number.isFinite(ts) && Date.now() - ts > staleMs) ||
+        (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid))
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return ageMs > 5000;
+  } catch {
+    return false;
+  }
+}
+
+function tryCreateLockFile(lockPath, token) {
+  try {
+    const fd = openSync(lockPath, "wx");
+    try {
+      writeSync(fd, `${JSON.stringify({ pid: process.pid, ts: Date.now(), token })}\n`);
+    } catch (writeErr) {
+      try {
+        closeSync(fd);
+      } catch {}
+      try {
+        unlinkSync(lockPath);
+      } catch {}
+      throw writeErr;
+    }
+    closeSync(fd);
+  } catch (err) {
+    const code = err?.code;
+    if (code === "EEXIST" || code === "EPERM" || code === "EACCES") {
+      return null;
+    }
+    throw err;
+  }
+
+  return async () => {
+    try {
+      const raw = readFileSync(lockPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed?.token !== token) return;
+      await retryFsOp(() => unlinkSync(lockPath), 10, 20);
+    } catch {}
+  };
+}
+
+export async function acquireBootstrapLock(
+  binDir,
+  { staleMs = BOOTSTRAP_LOCK_STALE_MS, waitMs = BOOTSTRAP_LOCK_WAIT_MS } = {},
+) {
+  const lockPath = path.join(binDir, ".bootstrap.lock");
+  const reclaimPath = `${lockPath}.reclaim`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + waitMs;
+  let delayMs = 25;
+
+  while (true) {
+    const acquired = tryCreateLockFile(lockPath, token);
+    if (acquired) return acquired;
+
+    if (isLockFileStale(lockPath, staleMs)) {
+      let reclaimFd = -1;
+      try {
+        reclaimFd = openSync(reclaimPath, "wx");
+      } catch (reclaimErr) {
+        if (reclaimErr?.code === "EEXIST") {
+          try {
+            if (Date.now() - statSync(reclaimPath).mtimeMs > 10_000) {
+              unlinkSync(reclaimPath);
+            }
+          } catch {}
+        }
+      }
+      if (reclaimFd >= 0) {
+        try {
+          closeSync(reclaimFd);
+        } catch {}
+        try {
+          // Re-check inside reclaim mutex so concurrent waiters cannot unlink a live process's fresh lock.
+          if (isLockFileStale(lockPath, staleMs)) {
+            try {
+              unlinkSync(lockPath);
+            } catch {}
+            const reclaimed = tryCreateLockFile(lockPath, token);
+            if (reclaimed) return reclaimed;
+          }
+        } finally {
+          try {
+            unlinkSync(reclaimPath);
+          } catch {}
+        }
+        continue;
+      }
+    }
+
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for bootstrap lock (${lockPath})`);
+    }
+    const jitter = Math.floor(Math.random() * 20);
+    await sleepMs(delayMs + jitter);
+    delayMs = Math.min(250, Math.round(delayMs * 1.5));
+  }
+}
+
+export async function swapBinarySafely(
+  tmpFile,
+  dstBin,
+  {
+    rename = renameSync,
+    unlink = unlinkSync,
+    exists = existsSync,
+    attempts = 5,
+    baseDelayMs = 40,
+  } = {},
+) {
+  let oldBackup = "";
+  let movedOld = false;
+  if (exists(dstBin)) {
+    oldBackup = `${dstBin}.${process.pid}.${Date.now()}.old`;
+    try {
+      await retryFsOp(() => rename(dstBin, oldBackup), attempts, baseDelayMs);
+      movedOld = true;
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  try {
+    await retryFsOp(() => rename(tmpFile, dstBin), attempts, baseDelayMs);
+  } catch (swapErr) {
+    if (movedOld) {
+      try {
+        await retryFsOp(() => rename(oldBackup, dstBin), attempts, baseDelayMs);
+      } catch {}
+    }
+    throw swapErr;
+  }
+
+  if (movedOld) {
+    try {
+      unlink(oldBackup);
+    } catch {}
+  }
+  cleanupOldBinaries(dstBin);
+}
+
+export async function ensureBootstrappedBinary(dataDir) {
   const existing = resolveBinary(dataDir);
   if (existing.path && !existing.stale) return existing.path;
 
@@ -252,9 +485,23 @@ async function ensureBootstrappedBinary(dataDir) {
   const dstBin = path.join(binDir, binName);
   const verStampPath = path.join(binDir, ".version");
   let tmpFile = "";
+  let releaseLock = null;
 
   try {
     mkdirSync(binDir, { recursive: true });
+    releaseLock = await acquireBootstrapLock(binDir);
+
+    // Re-check after acquiring the cross-process lock so concurrent cold starts share 1 download.
+    const afterLock = resolveBinary(dataDir);
+    if (afterLock.path && !afterLock.stale) return afterLock.path;
+    if (isExecutableFile(dstBin)) {
+      let stampedVer = "";
+      try {
+        stampedVer = readFileSync(verStampPath, "utf8").trim();
+      } catch {}
+      if (stampedVer === version) return dstBin;
+    }
+
     const [checksumsRaw, archiveBuf] = await Promise.all([
       fetchBufferWithTimeout(`${baseUrl}/checksums.txt`, 20000),
       fetchBufferWithTimeout(`${baseUrl}/${assetName}`, 90000),
@@ -280,17 +527,9 @@ async function ensureBootstrappedBinary(dataDir) {
       chmodSync(tmpFile, 0o755);
     }
 
-    if (existsSync(dstBin)) {
-      const oldBackup = `${dstBin}.${process.pid}.old`;
-      try {
-        renameSync(dstBin, oldBackup);
-        try {
-          unlinkSync(oldBackup);
-        } catch {}
-      } catch {}
-    }
-    renameSync(tmpFile, dstBin);
-    writeFileSync(verStampPath, `${version}\n`, "utf8");
+    await swapBinarySafely(tmpFile, dstBin);
+    tmpFile = "";
+    await writeFileAtomic(verStampPath, `${version}\n`, "utf8");
     return dstBin;
   } catch (err) {
     if (tmpFile) {
@@ -304,6 +543,10 @@ async function ensureBootstrappedBinary(dataDir) {
       return dstBin;
     }
     throw err;
+  } finally {
+    if (releaseLock) {
+      await releaseLock();
+    }
   }
 }
 
@@ -573,15 +816,58 @@ function runSupervisedMCP(args) {
       });
   }
 
+  function exitAfterStdout(code) {
+    let exited = false;
+    const done = () => {
+      if (exited) return;
+      exited = true;
+      process.exit(code);
+    };
+    try {
+      if (process.stdout && !process.stdout.destroyed && process.stdout.writable) {
+        process.stdout.write("", done);
+        const t = setTimeout(done, 250);
+        t.unref?.();
+        return;
+      }
+    } catch {}
+    done();
+  }
+
+  function handleWorkerSpawnError(w, binPath, err) {
+    if (worker === w) worker = null;
+    if (shuttingDown || w.closingForReload) return;
+    const reason = `PTC worker spawn error (${err.message}); check agy-ptc installation.`;
+    process.stderr.write(`agy-ptc worker spawn error (${binPath}): ${err.message}\n`);
+    failInFlightRequests(reason);
+    failPendingFrames(reason);
+    exitAfterStdout(1);
+  }
+
   function startWorker(needsReplay, explicitBinPath = "") {
     const binPath = explicitBinPath || resolveExistingBinary(dataDir) || binName;
     cleanupOldBinaries(binPath);
     const sig = statSignature(binPath);
 
-    const proc = spawn(binPath, args, {
-      stdio: ["pipe", "pipe", "inherit"],
-      windowsHide: true,
-    });
+    let proc;
+    try {
+      proc = spawn(binPath, args, {
+        stdio: ["pipe", "pipe", "inherit"],
+        windowsHide: true,
+      });
+    } catch (err) {
+      const w = {
+        proc: null,
+        binPath,
+        sig,
+        ready: false,
+        replaying: needsReplay,
+        closingForReload: false,
+      };
+      worker = w;
+      process.nextTick(() => handleWorkerSpawnError(w, binPath, err));
+      return;
+    }
     // A write racing worker exit raises EPIPE (EOF on Windows); the 'exit' handler fails those requests.
     proc.stdin.on("error", () => {});
 
@@ -624,13 +910,7 @@ function runSupervisedMCP(args) {
 
     proc.stdout.on("data", parseOut);
 
-    proc.on("error", (err) => {
-      if (worker === w) worker = null;
-      if (shuttingDown || w.closingForReload) return;
-      process.stderr.write(`agy-ptc worker spawn error (${binPath}): ${err.message}\n`);
-      failInFlightRequests(`PTC worker spawn error (${err.message}); check agy-ptc installation.`);
-      process.exit(1);
-    });
+    proc.on("error", (err) => handleWorkerSpawnError(w, binPath, err));
 
     proc.on("exit", (code) => {
       if (w.closingForReload) {
@@ -773,7 +1053,7 @@ function runSupervisedMCP(args) {
   function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (!worker) {
+    if (!worker || !worker.proc) {
       process.exit(0);
     }
     try {
@@ -795,9 +1075,38 @@ function runSupervisedMCP(args) {
   process.on("SIGTERM", shutdown);
 }
 
-const subArgs = process.argv.slice(2);
-if (subArgs[0] === "mcp") {
-  runSupervisedMCP(subArgs);
-} else {
-  runDirect(subArgs);
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  for (const flag of process.execArgv) {
+    if (
+      flag === "-e" ||
+      flag === "--eval" ||
+      flag === "-p" ||
+      flag === "--print" ||
+      flag.startsWith("--eval=") ||
+      flag.startsWith("--print=")
+    ) {
+      return false;
+    }
+  }
+  const selfPath = fileURLToPath(import.meta.url);
+  let a;
+  let b;
+  try {
+    a = realpathSync(process.argv[1]);
+    b = realpathSync(selfPath);
+  } catch {
+    a = path.resolve(process.argv[1]);
+    b = path.resolve(selfPath);
+  }
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isMainModule()) {
+  const subArgs = process.argv.slice(2);
+  if (subArgs[0] === "mcp") {
+    runSupervisedMCP(subArgs);
+  } else {
+    runDirect(subArgs);
+  }
 }

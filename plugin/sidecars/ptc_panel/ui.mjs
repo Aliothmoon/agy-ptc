@@ -644,47 +644,49 @@ export function buildUiHtml() {
     }
 
     async function refreshLogs() {
-      const q = encodeURIComponent(document.getElementById('log-search').value || '');
-      const res = await api('/api/logs?errorsOnly=' + (state.errorsOnly ? '1' : '0') + '&limit=50&q=' + q);
-      const entries = res.entries || [];
-      if (!entries.length) {
-        setLogsHtml('<div class="empty">' + esc(t('noLogs')) + '</div>');
-        return;
-      }
-      setLogsHtml(entries.map(head => {
-        const open = state.expanded.has(head.id);
-        const e = (open && state.details.get(head.id)) || head;
-        const bc = badgeClass(e.status, e.failedOps);
-        const tracesText = Array.isArray(e.traces) && e.traces.length
-          ? e.traces.map(tr => {
-              const stStr = tr.status || (tr.ok ? 'ok' : 'error');
-              const prefix = stStr === 'ok' ? 'OK  ' : (stStr === 'canceled' ? 'CNL ' : 'ERR ');
-              const cap = tr.capability || tr.op || '';
-              const target = tr.target ? '(' + tr.target + ')' : '';
-              const wave = tr.wave ? ' [w' + tr.wave + ']' : '';
-              return prefix + cap + target + ' (' + (tr.durationMs || 0) + 'ms)' + wave + (tr.error ? ' -> ' + tr.error : '');
-            }).join('\\n')
-          : '';
-        return '<div class="log-item">' +
-          '<div class="log-head" data-id="' + esc(e.id) + '">' +
-            '<div style="display:flex;align-items:center;gap:7px;min-width:0;">' +
-              '<span class="badge ' + bc + '">' + esc(e.status || 'unknown') + '</span>' +
-              '<span class="log-title">' + esc(e.title || e.id) + '</span>' +
+      try {
+        const q = encodeURIComponent(document.getElementById('log-search').value || '');
+        const res = await api('/api/logs?errorsOnly=' + (state.errorsOnly ? '1' : '0') + '&limit=50&q=' + q);
+        const entries = res.entries || [];
+        if (!entries.length) {
+          setLogsHtml('<div class="empty">' + esc(t('noLogs')) + '</div>');
+          return;
+        }
+        setLogsHtml(entries.map(head => {
+          const open = state.expanded.has(head.id);
+          const e = (open && state.details.get(head.id)) || head;
+          const bc = badgeClass(e.status, e.failedOps);
+          const tracesText = Array.isArray(e.traces) && e.traces.length
+            ? e.traces.map(tr => {
+                const stStr = tr.status || (tr.ok ? 'ok' : 'error');
+                const prefix = stStr === 'ok' ? 'OK  ' : (stStr === 'canceled' ? 'CNL ' : 'ERR ');
+                const cap = tr.capability || tr.op || '';
+                const target = tr.target ? '(' + tr.target + ')' : '';
+                const wave = tr.wave ? ' [w' + tr.wave + ']' : '';
+                return prefix + cap + target + ' (' + (tr.durationMs || 0) + 'ms)' + wave + (tr.error ? ' -> ' + tr.error : '');
+              }).join('\\n')
+            : '';
+          return '<div class="log-item">' +
+            '<div class="log-head" data-id="' + esc(e.id) + '">' +
+              '<div style="display:flex;align-items:center;gap:7px;min-width:0;">' +
+                '<span class="badge ' + bc + '">' + esc(e.status || 'unknown') + '</span>' +
+                '<span class="log-title">' + esc(e.title || e.id) + '</span>' +
+              '</div>' +
+              '<div class="log-meta">' + (e.durationMs || 0) + 'ms · ' + (e.hostOps || 0) + ' ops · ' + (e.responseBytes || 0) + 'B</div>' +
             '</div>' +
-            '<div class="log-meta">' + (e.durationMs || 0) + 'ms · ' + (e.hostOps || 0) + ' ops · ' + (e.responseBytes || 0) + 'B</div>' +
-          '</div>' +
-          (open && e === head ? '<div class="log-body"><div class="muted">' + esc(t('loading')) + '</div></div>' : '') +
-          (open && e !== head ? (
-            '<div class="log-body">' +
-              '<div class="muted">ID: ' + esc(e.id) + ' · ' + esc(t('workspaceLabel')) + esc(e.cwd || '-') + (e.autoSpilled ? esc(t('spilledTag')) : '') + '</div>' +
-              (e.errorMessage ? '<div class="sec-label" style="color:var(' + (e.status === 'partial_op_error' ? '--ptc-amber' : '--ptc-red') + ');">' + (e.status === 'partial_op_error' ? 'Caught Error' : 'Error') + ' (' + esc(e.errorCategory || '') + ')</div><pre>' + esc(e.errorMessage) + '</pre>' : '') +
-              (e.code ? '<div class="sec-label">' + esc(t('codeLabel')) + '</div><pre>' + esc(e.code) + '</pre>' : '') +
-              (tracesText ? '<div class="sec-label">' + esc(t('tracesLabel')) + '</div><pre>' + esc(tracesText) + '</pre>' : '') +
-              (e.resultPreview ? '<div class="sec-label">' + esc(t('resultLabel')) + '</div><pre>' + esc(e.resultPreview) + '</pre>' : '') +
-            '</div>'
-          ) : '') +
-        '</div>';
-      }).join(''));
+            (open && e === head ? '<div class="log-body"><div class="muted">' + esc(t('loading')) + '</div></div>' : '') +
+            (open && e !== head ? (
+              '<div class="log-body">' +
+                '<div class="muted">ID: ' + esc(e.id) + ' · ' + esc(t('workspaceLabel')) + esc(e.cwd || '-') + (e.autoSpilled ? esc(t('spilledTag')) : '') + '</div>' +
+                (e.errorMessage ? '<div class="sec-label" style="color:var(' + (e.status === 'partial_op_error' ? '--ptc-amber' : '--ptc-red') + ');">' + (e.status === 'partial_op_error' ? 'Caught Error' : 'Error') + ' (' + esc(e.errorCategory || '') + ')</div><pre>' + esc(e.errorMessage) + '</pre>' : '') +
+                (e.code ? '<div class="sec-label">' + esc(t('codeLabel')) + '</div><pre>' + esc(e.code) + '</pre>' : '') +
+                (tracesText ? '<div class="sec-label">' + esc(t('tracesLabel')) + '</div><pre>' + esc(tracesText) + '</pre>' : '') +
+                (e.resultPreview ? '<div class="sec-label">' + esc(t('resultLabel')) + '</div><pre>' + esc(e.resultPreview) + '</pre>' : '') +
+              '</div>'
+            ) : '') +
+          '</div>';
+        }).join(''));
+      } catch {}
     }
 
     document.getElementById('logs-list').addEventListener('click', async ev => {
