@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aliothmoon/mcplex/pkg/audit"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	ptcruntime "github.com/aliothmoon/mcplex/pkg/runtime"
 )
@@ -419,8 +420,11 @@ func detectGitSummary(ws string) string {
 	)
 	git := func(out *[]byte, errp *error, args ...string) {
 		defer wg.Done()
-		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "--no-pager"}, args...)...)
+		// Disable core.fsmonitor to avoid executing untrusted .git/config hooks on SessionStart.
+		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false"}, args...)...)
 		cmd.Dir = ws
+		cmd.WaitDelay = 200 * time.Millisecond
+		hideWindow(cmd)
 		o, err := cmd.Output()
 		*out = o
 		if errp != nil {
@@ -552,31 +556,19 @@ func sanitizeStatusField(s string, maxRunes int) string {
 	if s == "" {
 		return ""
 	}
+	stripped := output.StripAnsi(s)
 	var b strings.Builder
-	b.Grow(len(s))
-	inESC := false
-	runes := 0
-	for i := 0; i < len(s); i++ {
-		if inESC {
-			c := s[i]
-			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
-				inESC = false
-			}
-			continue
-		}
-		if s[i] == 0x1b {
-			inESC = true
-			continue
-		}
-		if s[i] == '\r' || s[i] == '\n' || s[i] == '\t' {
+	b.Grow(len(stripped))
+	for i := 0; i < len(stripped); i++ {
+		c := stripped[i]
+		if c == '\r' || c == '\n' || c == '\t' {
 			b.WriteByte(' ')
-			runes++
 			continue
 		}
-		if s[i] < 0x20 || s[i] == 0x7f {
+		if c < 0x20 || c == 0x7f {
 			continue
 		}
-		b.WriteByte(s[i])
+		b.WriteByte(c)
 	}
 	clean := strings.Join(strings.Fields(b.String()), " ")
 	r := []rune(clean)
@@ -662,10 +654,7 @@ func persistActiveWorkspaceHint(ws string) {
 	if pd := strings.TrimSpace(os.Getenv("PLUGIN_DATA")); pd != "" {
 		dirs = append(dirs, pd)
 	} else if h, hErr := os.UserHomeDir(); hErr == nil && h != "" {
-		dirs = append(dirs,
-			filepath.Join(h, ".gemini", "antigravity-cli", "plugin_data", "agy-ptc"),
-			filepath.Join(h, ".gemini", "antigravity", "plugin_data", "agy-ptc"),
-		)
+		dirs = append(dirs, audit.PluginDataDirs(h)...)
 	}
 	for _, d := range dirs {
 		if os.MkdirAll(d, 0o755) != nil {

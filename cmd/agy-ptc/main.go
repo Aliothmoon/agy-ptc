@@ -518,7 +518,7 @@ func runInstall(args []string) error {
 		targetDir = filepath.Join(userHomeDir(), ".gemini", "config", "plugins", pluginName)
 	}
 
-	if filepath.Clean(srcDir) != filepath.Clean(targetDir) {
+	if !sameCleanPath(srcDir, targetDir) {
 		if err := copyDirClean(srcDir, targetDir); err != nil {
 			return fmt.Errorf("copying plugin files: %w", err)
 		}
@@ -534,7 +534,7 @@ func runInstall(args []string) error {
 		return err
 	}
 	dstBin := filepath.Join(targetDir, "scripts", binName)
-	if filepath.Clean(exePath) != filepath.Clean(dstBin) {
+	if !sameCleanPath(exePath, dstBin) {
 		if err := os.MkdirAll(filepath.Dir(dstBin), 0o755); err != nil {
 			return err
 		}
@@ -544,7 +544,7 @@ func runInstall(args []string) error {
 	}
 	if userBinDir := detectUserBinDir(); userBinDir != "" {
 		pathBin := filepath.Join(userBinDir, binName)
-		if filepath.Clean(exePath) != filepath.Clean(pathBin) {
+		if !sameCleanPath(exePath, pathBin) {
 			_ = os.MkdirAll(userBinDir, 0o755)
 			if err := writeExecutableSafe(pathBin, rawBin); err == nil {
 				fmt.Printf("Installed CLI binary to %s\n", pathBin)
@@ -603,9 +603,7 @@ func runUninstall(args []string) error {
 		}
 		if userBinDir := detectUserBinDir(); userBinDir != "" {
 			pathBin := filepath.Join(userBinDir, binName)
-			if err := os.Remove(pathBin); err == nil {
-				fmt.Printf("Removed CLI binary %s\n", pathBin)
-			}
+			removeUserCLIBinary(pathBin, os.Stdout, os.Stderr)
 		}
 		for _, d := range dataDirCandidates(userHomeDir()) {
 			if _, err := os.Stat(d); os.IsNotExist(err) {
@@ -653,7 +651,7 @@ func runDoctor(args []string) error {
 
 	// 1. Live MCP handshake + PTC execution smoke check
 	mcpStart := time.Now()
-	if err := smokeTestMCP(exePath, target); err != nil {
+	if err := smokeTestMCP(exePath); err != nil {
 		return fmt.Errorf("MCP live check failed: %w", err)
 	}
 	fmt.Printf("  - MCP + PTC VM: OK (%dms handshake + TypeScript sandbox round-trip)\n", time.Since(mcpStart).Milliseconds())
@@ -669,10 +667,8 @@ func runDoctor(args []string) error {
 	// 3. `agy plugin validate --strict` if `agy` is installed and plugin.json exists
 	if _, statErr := os.Stat(filepath.Join(target, "plugin.json")); statErr == nil {
 		if agyBin, lookErr := exec.LookPath("agy"); lookErr == nil {
-			valCmd := exec.Command(agyBin, "plugin", "validate", "--strict", target)
-			valOut, valErr := valCmd.CombinedOutput()
-			if valErr != nil {
-				return fmt.Errorf("agy plugin validate --strict failed:\n%s", strings.TrimSpace(string(valOut)))
+			if valErr := validatePluginStrict(agyBin, target, pluginValidateTimeout); valErr != nil {
+				return valErr
 			}
 			fmt.Println("  - agy validate: PASSED (--strict, 0 warnings/errors)")
 		}
@@ -681,18 +677,89 @@ func runDoctor(args []string) error {
 	return nil
 }
 
-func smokeTestMCP(exePath, sampleCwd string) error {
+const pluginValidateTimeout = 15 * time.Second
+
+func validatePluginStrict(agyBin, target string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	valCmd := exec.CommandContext(ctx, agyBin, "plugin", "validate", "--strict", target)
+	valCmd.WaitDelay = 500 * time.Millisecond
+	valOut, valErr := valCmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("agy plugin validate --strict timed out after %s", timeout)
+	}
+	if valErr != nil {
+		msg := strings.TrimSpace(string(valOut))
+		if msg == "" {
+			msg = valErr.Error()
+		}
+		return fmt.Errorf("agy plugin validate --strict failed:\n%s", msg)
+	}
+	return nil
+}
+
+func sameCleanPath(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	if absA, err := filepath.Abs(a); err == nil {
+		a = absA
+	}
+	if absB, err := filepath.Abs(b); err == nil {
+		b = absB
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func removeUserCLIBinary(pathBin string, stdout, stderr io.Writer) {
+	err := os.Remove(pathBin)
+	if err == nil {
+		fmt.Fprintf(stdout, "Removed CLI binary %s\n", pathBin)
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		if fi, stErr := os.Stat(pathBin); stErr == nil && !fi.IsDir() {
+			movedPath := fmt.Sprintf("%s.%d.old", pathBin, time.Now().UnixNano())
+			if renErr := os.Rename(pathBin, movedPath); renErr == nil {
+				fmt.Fprintf(stdout, "Moved running CLI binary aside: %s -> %s\n", pathBin, movedPath)
+				fmt.Fprintf(stderr, "warning: could not delete running CLI binary %s (%v); moved aside to %s — remove it manually after exit\n", pathBin, err, movedPath)
+				return
+			}
+		}
+	}
+	fmt.Fprintf(stderr, "warning: could not remove CLI binary %s (%v); remove it manually\n", pathBin, err)
+}
+
+func smokeTestMCP(exePath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Isolated data dir keeps the smoke run out of the user's executions.jsonl, stats, and status line.
-	dataDir, err := os.MkdirTemp("", "agy-ptc-doctor-*")
+	// Isolated data dir and workspace keep the smoke run out of the user's logs/state
+	// and satisfy AGY_PTC_STRICT_WORKSPACE=1 / MCPLEX_STRICT_WORKSPACE=1 regardless of caller CWD.
+	smokeRoot, err := os.MkdirTemp("", "agy-ptc-doctor-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dataDir)
+	defer os.RemoveAll(smokeRoot)
 
-	cmd := exec.CommandContext(ctx, exePath, "mcp", "--data-dir", dataDir)
+	dataDir := filepath.Join(smokeRoot, "data")
+	smokeWs := filepath.Join(smokeRoot, "workspace")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(smokeWs, 0o755); err != nil {
+		return err
+	}
+
+	cmd := exec.CommandContext(ctx, exePath, "mcp", "--data-dir", dataDir, "--cwd", smokeWs)
+	cmd.WaitDelay = 500 * time.Millisecond
 	var stdout, stderr bytes.Buffer
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -727,7 +794,7 @@ func smokeTestMCP(exePath, sampleCwd string) error {
 			"params": map[string]any{
 				"name": "exec",
 				"arguments": map[string]any{
-					"cwd":      sampleCwd,
+					"cwd":      smokeWs,
 					"code":     `const x: number = 21 * 2; return { answer: x, msg: P.hello };`,
 					"payloads": map[string]string{"hello": "world"},
 				},
