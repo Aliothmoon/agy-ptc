@@ -40,7 +40,7 @@ agy plugin install https://github.com/Aliothmoon/agy-ptc/tree/main/plugin
 - **`fs`**: `fs.read` (supports line ranges, `tail`, `.gz`, UTF-16 BOM, and Windows GBK/GB18030/Shift-JIS fallback), `fs.cat`, `fs.write`, `fs.bytes`, `fs.hash`, `fs.stat`, `fs.list`, `fs.tree`
 - **`edit` & `tx`**: Low-token symbol & anchor edits (`edit.apply`, `edit.replaceSymbol`, `edit.insertSymbol`, `edit.replace`) plus opt-in transactional rollback (`tx.begin() -> edit -> verify -> commit`)
 - **`git` & `sh`**: Structured read-only `git.*` (`status`, `diff`, `log`, `show`, `blame`, `query` incl. `grep`) and process-tree-managed `<15s` checks (`sh.exec`, `sh.run`, `sh.checks`)
-- **`state` & `mcp`**: Cross-turn persistent KV store with `state.ns("<role>")` / `namespace` isolation for concurrent subagents (`2.1 MiB` per key / `8 MiB` workspace cap), CommonMark fence-safe truncation + `SpillDigest` paging (`state.page`), and external MCP client bridging (`tools.search`, `mcp.<server>.<tool>`)
+- **`state` & `mcp`**: Cross-turn persistent KV store with `state.ns("<role>")` / `namespace` isolation for concurrent subagents (`2.1 MiB` per key / `8 MiB` per namespace), CommonMark fence-safe truncation + `SpillDigest` paging (`state.page`), and external MCP client bridging (`tools.search`, `mcp.<server>.<tool>`)
 
 ---
 

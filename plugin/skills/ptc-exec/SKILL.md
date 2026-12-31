@@ -20,7 +20,7 @@ description: >-
 - Top-level `await`, `print()` / `console.log()` stdout, and `return` work directly. Do **not** wrap `code` in `async function main() {}`. Calling `print()` without `return` streams raw unescaped stdout directly under the full inline budget (auto-spilling to `state.get("__last_result")` if oversized) — ideal for multiline code, diffs, and log summaries.
 - `import type { ... } from "..."` and `import ... from "node:<mod>"` are handled automatically; Node-compatible globals & modules (`Buffer`, `zlib`, `util`, `assert`, `events`, `querystring`, `string_decoder`, `path`, `crypto`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, timers, `structuredClone`, `performance.now()`, `await sleep(ms)`, read-only `process` with `env` redacted, and info-only `os`) are available out-of-the-box alongside host capabilities (`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `state`, `workspaces`, `tools`, `mcp`).
 - Read-only `git.*` probes and `sh.exec` (`settle: true`, `15s` default timeout) return structured `{ ok: false, timedOut, ... }` / diagnostic strings instead of crashing `Promise.all`.
-- **Op budget**: each exec allows at most **400 host calls** (every `fs.*` / `search.*` / `state.*` / `sh.*` / ... call counts); beyond that it fails with `op budget exceeded (400 host calls)`. Batch (`fs.tree`, `fs.cat`, `ast.outlines`, `sh.checks`) or split the program instead of looping one call per item.
+- **Op budget**: each exec allows at most **400 host calls** (every `fs.*` / `search.*` / `sh.*` / ... call counts; `state.*` does not; raise with env `AGY_PTC_MAX_OPS`); beyond that it fails with `op budget exceeded (400 host calls)`. Batch (`fs.tree`, `fs.cat`, `fs.stat(paths[])`, `ast.outlines`, `sh.checks`) or split the program instead of looping one call per item.
 - **Timeouts & Process-Tree Protection**: `mcp_agy-ptc_vm_exec` enforces a **`20s` default deadline** (auto-extending up to `120s` when an inner `sh.*` / `t.verify` requests a larger timeout, or capped strictly when top-level `timeoutMs` (`500..120000`) is set) and automatically terminates entire child process trees + closes inherited pipes on timeout so runaway commands never hang.
 - **Fast Checks vs. Long Background Tasks**: Run `<15s` checks (`go vet`, `tsc --noEmit`, lint, package-scoped unit tests) inside `sh.checks` / `tx.verify`. For `>15s` full test suites, heavy builds, or `IsDaemon: true` servers, hand off to native `run_command(WaitMsBeforeAsync: 500..2000)` + `manage_task` so `/tasks` streams live logs and wakes the session automatically.
 
@@ -56,7 +56,7 @@ await edit.apply({
 const check = await sh.checks([
   { name: "vet", command: "go vet ./..." },
   { name: "unit", command: "go test ./internal/service/...", cwd: "." },
-]); // Also accepts string[] (max 12 commands) and { cwd, concurrency, timeoutSec, compact }; compact defaults true (pass compact: false for full output)
+]); // Also accepts string[] (max 32 commands) and { cwd, concurrency, timeoutSec, compact }; compact defaults true (pass compact: false for full output)
 
 return check.ok ? { ok: true, summary: check.summary } : { ok: false, failures: check.failures };
 ```
@@ -95,13 +95,15 @@ return prev.slice(0, 25);
 
 ## 5. Less-Common `fs` / `ast` / `sh` / `git` Shapes & Options
 
-- `fs.stat(path)` -> `{ path, size, isDir, modTime, mtimeMs }` (plain object; no Node `.isDirectory()` method).
-- `fs.list(dir, opts?)` -> `string[]` by default (dirs end with `/`); `{ detail: true }` -> `[{ name, isDir, size }]`.
+- `fs.stat(path)` -> `{ path, size, isDir, modTime, mtimeMs }` (plain object; no Node `.isDirectory()` method); `fs.stat(paths[])` -> `{ [path]: stat | null }` (max 1000, `null` = missing).
+- `fs.cat("path")` -> text; `fs.cat(paths[])` -> `{ [path]: text | null }`.
+- `fs.rm(dir, { recursive: true })` deletes a non-empty dir only below the OS temp dir (`os.tmpdir()`); elsewhere it is `NeedsApproval`.
+- `fs.list(dir, opts?)` -> `string[]` by default (dirs end with `/`); `{ detail: true }` -> `[{ name, isDir, size, mtimeMs }]`.
 - `fs.write(path, content, { eol?: "lf" | "crlf" })`: default keeps the file's existing style; new `.bat`/`.cmd` files get CRLF.
 - `fs.bytes(path, { offset?, length? })`: negative `offset` counts from the end; `<= 2 MB` per call.
 - `fs.hash(path, algo?)`: streams files of any size; `sha256` default, also `sha512` / `sha1` / `md5`.
 - `fs.tree(path, depth?)`: depth is clamped to `1..5`.
 - `ast.outline(path)` -> single `FileOutline`, while `ast.outlines(paths)` -> `FileOutline[]` (max 50 files); `ast.search(...)` -> `Array<{ file, kind, name, signature?, startLine, endLine }>`; `ast.read(path, sym, { lineNumbers? })`.
 - `sh.exec(cmd, opts?)` runs a shell command and returns `{ ok, exitCode, timedOut, output, durationMs }` (no `.stdout`/`.stderr`); `sh.run(file, args?, opts?)` takes an executable plus an `args[]` array (never a full shell string) and returns `{ ok, exitCode, timedOut, stdout, stderr, durationMs, truncated? }` (no `.output`).
-- `sh.checks(items, opts?)`: max 12 commands per call; `compact` defaults to `true` (pass `compact: false` for full output).
+- `sh.checks(items, opts?)`: max 32 commands per call; `compact` defaults to `true` (pass `compact: false` for full output).
 - `git.branch(repoDir?)` lists branches (`branch --list -v`); `git.query(...)` accepts read-only subcommands, incl. `grep`, `for-each-ref`, `rev-list`, `worktree list`, `stash list`, `stash show`.

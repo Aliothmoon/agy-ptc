@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
@@ -86,19 +86,57 @@ function isExecutableFile(p) {
 
 function findOnPath(exeName) {
   if (process.env.AGY_PTC_SKIP_PATH === "1") return "";
+  return searchPath(exeName);
+}
+
+function searchPath(exeName) {
   const pathEnv = process.env.PATH || process.env.Path || "";
   for (const rawDir of pathEnv.split(path.delimiter)) {
     const dir = rawDir.trim().replace(/^"|"$/g, "");
-    if (!dir) continue;
+    if (!path.isAbsolute(dir)) continue; // never run a binary from the current directory
     const cand = path.join(dir, exeName);
     if (isExecutableFile(cand)) return cand;
   }
   return "";
 }
 
+// True when version a (x.y.z) is older than b, or a is not a version.
+export function isOlderVersion(a, b) {
+  const parse = (v) => /^v?(\d+)\.(\d+)\.(\d+)(-[\w.]+)?/.exec(String(v).trim());
+  const x = parse(a);
+  const y = parse(b);
+  if (!y) return false;
+  if (!x) return true;
+  for (let i = 1; i <= 3; i++) {
+    if (Number(x[i]) !== Number(y[i])) return Number(x[i]) < Number(y[i]);
+  }
+  return Boolean(x[4]) && !y[4];
+}
+
+const pathVersionCache = new Map(); // "path|mtime:size" -> version
+
+function binaryVersion(binPath) {
+  const key = `${binPath}|${statSignature(binPath)}`;
+  if (!pathVersionCache.has(key)) {
+    let version = "";
+    try {
+      const out = execFileSync(binPath, ["version"], {
+        encoding: "utf8",
+        timeout: 5000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      version = /\bv?(\d+\.\d+\.\d+\S*)/.exec(out)?.[1] ?? "";
+    } catch {}
+    pathVersionCache.set(key, version);
+  }
+  return pathVersionCache.get(key);
+}
+
 // Returns { path, stale }. path is immediately usable ("" when Marketplace first-run bootstrap is needed);
-// stale marks a PLUGIN_DATA binary whose .version lags plugin.json: serve it now, refresh in the background.
-function resolveBinary(dataDir) {
+// stale marks a binary older than plugin.json (PLUGIN_DATA by its .version stamp, PATH by `agy-ptc version`):
+// serve it now, refresh PLUGIN_DATA in the background. probePath: false skips running the PATH binary.
+function resolveBinary(dataDir, { probePath = true } = {}) {
   if (process.env.AGY_PTC_BIN && isExecutableFile(process.env.AGY_PTC_BIN)) {
     return { path: process.env.AGY_PTC_BIN, stale: false };
   }
@@ -124,11 +162,13 @@ function resolveBinary(dataDir) {
     return { path: dataBin, stale: Boolean(manifestVer) && stampedVer !== manifestVer };
   }
 
-  return { path: findOnPath(binName), stale: false };
+  const pathBin = findOnPath(binName);
+  const stale = Boolean(pathBin && manifestVer && probePath) && isOlderVersion(binaryVersion(pathBin), manifestVer);
+  return { path: pathBin, stale };
 }
 
 function resolveExistingBinary(dataDir) {
-  return resolveBinary(dataDir).path;
+  return resolveBinary(dataDir, { probePath: false }).path;
 }
 
 function mapPlatformTarget() {
@@ -235,7 +275,45 @@ function extractBinaryFromTarGz(buf, targetBaseName) {
   throw new Error(`${targetBaseName} not found in tar.gz archive`);
 }
 
-async function fetchBufferWithTimeout(url, timeoutMs = 60000) {
+// Node's fetch ignores proxy variables unless NODE_USE_ENV_PROXY is supported and set; curl always honors them and NO_PROXY.
+export function proxyConfigured(url, env = process.env) {
+  const names = url.startsWith("https:") ? ["https_proxy", "HTTPS_PROXY"] : ["http_proxy"];
+  return [...names, "all_proxy", "ALL_PROXY"].some((k) => (env[k] || "").trim() !== "");
+}
+
+function curlBuffer(curlBin, url, timeoutMs) {
+  // -q: a user's .curlrc must not relax TLS checks for a binary download.
+  const args = ["-q", "-fsSL", "--connect-timeout", "10", "--max-time", String(Math.ceil(timeoutMs / 1000))];
+  if (url.startsWith("https:")) args.push("--proto-redir", "=https");
+  args.push("-A", "agy-ptc-plugin-bootstrap", "--", url);
+  return new Promise((resolve, reject) => {
+    execFile(
+      curlBin,
+      args,
+      { encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true },
+      (err, stdout) => (err ? reject(new Error(`curl exit ${err.code ?? err.signal}`)) : resolve(stdout)),
+    );
+  });
+}
+
+export async function fetchBufferWithTimeout(url, timeoutMs = 60000) {
+  const curlBin = proxyConfigured(url) ? searchPath(process.platform === "win32" ? "curl.exe" : "curl") : "";
+  if (!curlBin) return fetchDirect(url, timeoutMs);
+  const deadline = Date.now() + timeoutMs; // shared by both attempts so the bootstrap lock never goes stale mid-download
+  try {
+    return await curlBuffer(curlBin, url, timeoutMs);
+  } catch (curlErr) {
+    const left = deadline - Date.now();
+    if (left < 1000) throw curlErr;
+    try {
+      return await fetchDirect(url, left);
+    } catch (err) {
+      throw new Error(`${err.message}; via proxy: ${curlErr.message}`);
+    }
+  }
+}
+
+async function fetchDirect(url, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {

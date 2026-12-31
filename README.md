@@ -80,7 +80,7 @@ Requires **Antigravity (`agy`)** with **Node.js `18+`** on `PATH` (`ripgrep` `rg
 agy plugin install https://github.com/Aliothmoon/agy-ptc/tree/main/plugin
 ```
 
-On first launch (and automatically across plugin version updates), the bundled `launch.mjs` supervisor downloads the matching platform archive + `checksums.txt` from GitHub Releases, verifies its **SHA-256** digest, and extracts the static `agy-ptc` binary into `${PLUGIN_DATA}/bin/`.
+On first launch (and automatically across plugin version updates), the bundled `launch.mjs` supervisor downloads the matching platform archive + `checksums.txt` from GitHub Releases, verifies its **SHA-256** digest, and extracts the static `agy-ptc` binary into `${PLUGIN_DATA}/bin/`. Downloads honor `HTTPS_PROXY` / `NO_PROXY` when `curl` is available. An older `agy-ptc` on `PATH` keeps serving until the download lands; set `AGY_PTC_BIN` to pin a specific binary.
 
 ### Option 2: Prebuilt Release Archive (Includes Standalone `agy-ptc` CLI & TUI)
 
@@ -222,7 +222,7 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- **Workspace-shared `state` & multi-agent isolation**: All `state.*` methods are synchronous (`state.get(key)` returns `null` when missing; `state.delete(key)` returns `{ deleted: boolean }`), and ordinary `state` keys persist per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` total). Concurrent subagents or swarm workers sharing one `cwd` should isolate keys via `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; session spill handles (`__result_N` / `__last_result`) remain directly readable across namespaces.
+- **Workspace-shared `state` & multi-agent isolation**: All `state.*` methods are synchronous (`state.get(key)` returns `null` when missing; `state.delete(key)` returns `{ deleted: boolean }`), and ordinary `state` keys persist per workspace (`2,228,224 B` / `~2.1 MiB` per key, `8 MiB` per namespace). Concurrent subagents or swarm workers sharing one `cwd` should isolate keys via `state.ns("<role>")` or pass `namespace: "<role>"` on `mcp_agy-ptc_vm_exec`; `namespace` also isolates spill handles (`__result_N` / `__last_result`), so page them with the same `namespace`.
 - Oversized outputs (`>9.6 KB`) auto-save to `state.get("__result_N")` with CommonMark fence-safe truncation, a structural `Digest`, and line-aligned paging (`print(state.page("__result_1", 2))`).
 - Discovers both global `~/.gemini/config/mcp_config.json` and enabled plugin `mcp_config.json` servers. Remote OAuth MCP servers managed privately by `agy` CLI fast-fail HTTP `401`/`403` with `NeedsApproval`, guiding the agent to call native `call_mcp_tool` directly without asking the user to re-login.
 

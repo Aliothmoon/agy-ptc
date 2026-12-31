@@ -80,7 +80,7 @@ flowchart LR
 agy plugin install https://github.com/Aliothmoon/agy-ptc/tree/main/plugin
 ```
 
-首次启动（以及后续插件版本升级）时，内置的 `launch.mjs` 守护进程会自动从 GitHub Releases 下载对应系统架构的发布包与 `checksums.txt`，完成 **SHA-256 强校验**后解压至 `${PLUGIN_DATA}/bin/`，真正开箱即用。
+首次启动（以及后续插件版本升级）时，内置的 `launch.mjs` 守护进程会自动从 GitHub Releases 下载对应系统架构的发布包与 `checksums.txt`，完成 **SHA-256 强校验**后解压至 `${PLUGIN_DATA}/bin/`，真正开箱即用。系统装有 `curl` 时，下载会遵循 `HTTPS_PROXY` / `NO_PROXY`。若 `PATH` 中的 `agy-ptc` 较旧，会先用它提供服务，下载完成后自动切换；如需固定使用某个二进制，请设置 `AGY_PTC_BIN`。
 
 ### 方式二：下载预编译 Release 包（含独立 `agy-ptc` CLI 与实时 TUI）
 
@@ -221,7 +221,7 @@ if (found.length > 0) {
   print(res.text.slice(0, 600));
 }
 ```
-- **工作区共享与多智能体隔离**：`state.*` 均为同步方法（`state.get(key)` 缺失时返回 `null`，`state.delete(key)` 返回 `{ deleted: boolean }`）；普通 `state` 键值按工作区持久化共享（单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区总上限 `8 MiB`）。多并发子智能体或 swarm 共享同一 `cwd` 时，请使用 `state.ns("<role>")` 或在 `mcp_agy-ptc_vm_exec` 传入 `namespace: "<role>"` 隔离键空间；溢出句柄（`__result_N` / `__last_result`）在命名空间内仍可直接读取与分页。
+- **工作区共享与多智能体隔离**：`state.*` 均为同步方法（`state.get(key)` 缺失时返回 `null`，`state.delete(key)` 返回 `{ deleted: boolean }`）；普通 `state` 键值按工作区持久化共享（单键上限 `2,228,224 B` / 约 `2.1 MiB`，每个命名空间上限 `8 MiB`）。多并发子智能体或 swarm 共享同一 `cwd` 时，请使用 `state.ns("<role>")` 或在 `mcp_agy-ptc_vm_exec` 传入 `namespace: "<role>"` 隔离键空间；`namespace` 同时隔离溢出句柄（`__result_N` / `__last_result`），分页时请传入相同的 `namespace`。
 - 超长输出（`>9.6 KB`）自动存入 `state.get("__result_N")`，提供 CommonMark 代码围栏安全截断、结构化 `Digest` 摘要与整行分页（`print(state.page("__result_1", 2))`）。
 - 自动发现全局 `~/.gemini/config/mcp_config.json` 与已启用插件的 `mcp_config.json`；对于由 `agy` CLI 私有托管 OAuth 凭据的远程 MCP 服务（如 `sentry`），遇到 HTTP `401`/`403` 时快速返回 `NeedsApproval`，引导模型直接走宿主原生 `call_mcp_tool`（无需重登）。
 
